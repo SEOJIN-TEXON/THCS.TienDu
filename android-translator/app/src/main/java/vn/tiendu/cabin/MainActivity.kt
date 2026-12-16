@@ -46,7 +46,7 @@ class MainActivity : AppCompatActivity() {
 
     private val prefs by lazy { getSharedPreferences("cabin", MODE_PRIVATE) }
     private lateinit var recognizer: ContinuousRecognizer
-    private var translator: ClaudeTranslator? = null
+    private var translator: GeminiTranslator? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
 
@@ -253,23 +253,23 @@ class MainActivity : AppCompatActivity() {
 
     private fun rebuildTranslator() {
         translator?.shutdown()
-        val key = prefs.getString("key", "").orEmpty().trim()
-        val model = prefs.getString("model", ClaudeTranslator.MODEL_OPUS)!!
-        translator = if (key.isEmpty()) null else ClaudeTranslator(key, model)
-        tvStatus.text = if (key.isEmpty()) "Nhập Claude API key trong ⚙" else "Sẵn sàng · $model"
+        val key = prefs.getString("gkey", "").orEmpty().trim()
+        val model = prefs.getString("gmodel", GeminiTranslator.MODEL_FLASH_LITE)!!
+        translator = if (key.isEmpty()) null else GeminiTranslator(key, model)
+        tvStatus.text = if (key.isEmpty()) "Nhập Gemini API key trong ⚙" else "Sẵn sàng · $model"
     }
 
     private fun showSettings() {
         val pad = (16 * resources.displayMetrics.density).toInt()
         val keyInput = EditText(this).apply {
-            hint = "Claude API key (sk-ant-…)"
+            hint = "Gemini API key (AIza…)"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setText(prefs.getString("key", ""))
+            setText(prefs.getString("gkey", ""))
         }
-        val opus = RadioButton(this).apply { text = "Claude Opus 5.5 — dịch hay nhất"; id = View.generateViewId() }
-        val haiku = RadioButton(this).apply { text = "Claude Haiku 5.5 — nhanh nhất, rẻ nhất"; id = View.generateViewId() }
-        val group = RadioGroup(this).apply { addView(opus); addView(haiku) }
-        group.check(if (prefs.getString("model", ClaudeTranslator.MODEL_OPUS) == ClaudeTranslator.MODEL_HAIKU) haiku.id else opus.id)
+        val lite = RadioButton(this).apply { text = "Gemini Flash-Lite — nhanh nhất, nhiều lượt free"; id = View.generateViewId() }
+        val flash = RadioButton(this).apply { text = "Gemini Flash — dịch hay hơn, ít lượt free"; id = View.generateViewId() }
+        val group = RadioGroup(this).apply { addView(lite); addView(flash) }
+        group.check(if (prefs.getString("gmodel", GeminiTranslator.MODEL_FLASH_LITE) == GeminiTranslator.MODEL_FLASH) flash.id else lite.id)
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, 0)
@@ -282,8 +282,8 @@ class MainActivity : AppCompatActivity() {
             .setView(box)
             .setPositiveButton("Lưu") { _, _ ->
                 prefs.edit()
-                    .putString("key", keyInput.text.toString().trim())
-                    .putString("model", if (group.checkedRadioButtonId == haiku.id) ClaudeTranslator.MODEL_HAIKU else ClaudeTranslator.MODEL_OPUS)
+                    .putString("gkey", keyInput.text.toString().trim())
+                    .putString("gmodel", if (group.checkedRadioButtonId == flash.id) GeminiTranslator.MODEL_FLASH else GeminiTranslator.MODEL_FLASH_LITE)
                     .apply()
                 rebuildTranslator()
             }
@@ -299,8 +299,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
-        const val CHUNK_WORDS = 8
-        const val CHUNK_CHARS = 16
+        const val CHUNK_WORDS = 12
+        const val CHUNK_CHARS = 24
         const val MAX_SOURCE_CHARS = 4000
     }
 }
