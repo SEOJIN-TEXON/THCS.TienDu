@@ -113,7 +113,10 @@ class MainActivity : AppCompatActivity() {
         }
         if (swSpeak.isChecked) ensureTts()
 
-        recognizer = ContinuousRecognizer(this, ::onPartial, ::onFinal) { tvStatus.text = it }
+        recognizer = ContinuousRecognizer(this, ::onPartial, ::onFinal, { tvStatus.text = it }) { msg ->
+            stopListening()
+            tvStatus.text = msg
+        }
         rebuildTranslator()
         if (translator == null) showSettings()
     }
@@ -254,8 +257,13 @@ class MainActivity : AppCompatActivity() {
     private fun rebuildTranslator() {
         translator?.shutdown()
         val key = prefs.getString("gkey", "").orEmpty().trim()
-        val model = prefs.getString("gmodel", GeminiTranslator.MODEL_FLASH_LITE)!!
-        translator = if (key.isEmpty()) null else GeminiTranslator(key, model)
+        val choice = prefs.getString("gmodel", GeminiTranslator.MODEL_FLASH_LITE)!!
+        val lite = choice != GeminiTranslator.MODEL_FLASH
+        val model = prefs.getString(if (lite) "resolvedLite" else "resolvedFlash", null) ?: choice
+        translator = if (key.isEmpty()) null else GeminiTranslator(key, model, lite) { picked ->
+            prefs.edit().putString(if (lite) "resolvedLite" else "resolvedFlash", picked).apply()
+            runOnUiThread { tvStatus.text = "Đã chuyển sang model $picked" }
+        }
         tvStatus.text = if (key.isEmpty()) "Nhập Gemini API key trong ⚙" else "Sẵn sàng · $model"
     }
 
@@ -283,6 +291,7 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("Lưu") { _, _ ->
                 prefs.edit()
                     .putString("gkey", keyInput.text.toString().trim())
+                    .remove("resolvedLite").remove("resolvedFlash")
                     .putString("gmodel", if (group.checkedRadioButtonId == flash.id) GeminiTranslator.MODEL_FLASH else GeminiTranslator.MODEL_FLASH_LITE)
                     .apply()
                 rebuildTranslator()

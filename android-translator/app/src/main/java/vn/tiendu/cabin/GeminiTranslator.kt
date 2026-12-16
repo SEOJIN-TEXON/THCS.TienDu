@@ -14,7 +14,13 @@ import java.util.concurrent.Executors
  * order. Each request carries the most recent fragments as context so consecutive
  * pieces read as one continuous speech.
  */
-class GeminiTranslator(private val apiKey: String, private val model: String) {
+class GeminiTranslator(
+    private val apiKey: String,
+    @Volatile var model: String,
+    private val preferLite: Boolean,
+    /** Called (on a worker thread) when the configured model is gone and another was picked. */
+    private val onModelChanged: (String) -> Unit,
+) {
 
     private val pool = Executors.newFixedThreadPool(3)
     @Volatile private var sendThinkingConfig = true
@@ -44,6 +50,13 @@ class GeminiTranslator(private val apiKey: String, private val model: String) {
                         }
                         // Free-tier rate limit or overload: back off and retry.
                         (e.code == 429 || e.code == 503) && attempt <= 3 -> Thread.sleep(1500L * attempt)
+                        // Model retired or renamed: ask Google which models exist and pick one.
+                        e.code == 404 && attempt <= 1 -> {
+                            val picked = pickModel()
+                                ?: run { onError("Không tìm thấy model Gemini nào dùng được (404)"); return@execute }
+                            model = picked
+                            onModelChanged(picked)
+                        }
                         e.code == 429 -> { onError("Hết lượt miễn phí (429), chờ một lúc rồi nói tiếp"); return@execute }
                         e.code == 400 || e.code == 403 -> { onError("API key hoặc model không hợp lệ (${e.code})"); return@execute }
                         else -> { onError("HTTP ${e.code}"); return@execute }
@@ -130,10 +143,41 @@ class GeminiTranslator(private val apiKey: String, private val model: String) {
         Reply with the translation only: no quotes, notes, labels or explanations. If the fragment holds only filler sounds, reply with nothing.
     """.trimIndent()
 
+    /** Lists the models this key can use and picks the newest stable Flash(-Lite) text model. */
+    private fun pickModel(): String? {
+        val conn = (URL("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200")
+            .openConnection() as HttpURLConnection).apply {
+            connectTimeout = 10_000; readTimeout = 15_000
+            setRequestProperty("x-goog-api-key", apiKey)
+        }
+        val names = try {
+            if (conn.responseCode != 200) return null
+            val arr = JSONObject(conn.inputStream.bufferedReader().readText()).optJSONArray("models") ?: return null
+            (0 until arr.length()).map { arr.getJSONObject(it) }.filter { m ->
+                val methods = m.optJSONArray("supportedGenerationMethods")
+                methods != null && (0 until methods.length()).any { methods.getString(it) == "generateContent" }
+            }.map { it.getString("name").removePrefix("models/") }
+        } finally { conn.disconnect() }
+
+        val text = names.filter { n ->
+            n.contains("flash") && listOf("image", "tts", "audio", "live", "embedding", "thinking", "exp")
+                .none { n.contains(it) }
+        }
+        fun version(n: String) = Regex("[0-9]+([.][0-9]+)?").find(n)?.value?.toDoubleOrNull() ?: 0.0
+        fun best(c: List<String>) = c.sortedWith(
+            compareBy<String> { it.contains("preview") }.thenByDescending { version(it) }
+        ).firstOrNull()
+
+        val lite = text.filter { it.contains("lite") }
+        val full = text.filterNot { it.contains("lite") }
+        return if (preferLite) best(lite) ?: best(full) else best(full) ?: best(lite)
+    }
+
     fun shutdown() = pool.shutdownNow()
 
     companion object {
-        const val MODEL_FLASH_LITE = "gemini-2.5-flash-lite"
-        const val MODEL_FLASH = "gemini-2.5-flash"
+        // Google's aliases for the current Flash models; if they ever 404, pickModel() takes over.
+        const val MODEL_FLASH_LITE = "gemini-flash-lite-latest"
+        const val MODEL_FLASH = "gemini-flash-latest"
     }
 }
