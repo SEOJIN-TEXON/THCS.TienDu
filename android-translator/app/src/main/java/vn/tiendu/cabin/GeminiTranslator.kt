@@ -40,7 +40,7 @@ class GeminiTranslator(
         val (i, key) = nextKey() ?: return
         try {
             val sb = StringBuilder()
-            stream(key, buildBody("xin chào", emptyList(), LANGUAGES[1], LANGUAGES[0]), { sb.append(it) })
+            stream(key, buildBody("xin chào", emptyList(), LANGUAGES[1], LANGUAGES[0], null), { sb.append(it) })
             onInfo("✓ Dịch OK · $model · ${keys.size} key")
         } catch (e: HttpError) {
             if (e.code == 400 && sendThinkingConfig && e.body.contains("thinking", ignoreCase = true)) {
@@ -57,6 +57,7 @@ class GeminiTranslator(
         context: List<Pair<String, String?>>,
         source: Lang,
         target: Lang,
+        profile: Profile?,
         onDelta: (String) -> Unit,
         onDone: () -> Unit,
         onError: (String) -> Unit,
@@ -67,7 +68,7 @@ class GeminiTranslator(
             while (attempts++ < keys.size * 2 + 4) {
                 val (i, key) = nextKey() ?: run { onError("Tất cả key đều hết lượt, thử lại sau ít phút"); return@execute }
                 try {
-                    stream(key, buildBody(fragment, context, source, target), onDelta)
+                    stream(key, buildBody(fragment, context, source, target, profile), onDelta)
                     onDone()
                     return@execute
                 } catch (e: HttpError) {
@@ -213,8 +214,17 @@ class GeminiTranslator(
         context: List<Pair<String, String?>>,
         source: Lang,
         target: Lang,
+        profile: Profile?,
     ): String {
         val prompt = buildString {
+            val examples = profile?.relevantExamples(
+                fragment + " " + context.joinToString(" ") { it.first }, source, target
+            ).orEmpty()
+            if (examples.isNotEmpty()) {
+                append("<examples note=\"approved translations by this user; follow their wording and style\">\n")
+                for (e in examples) append("${source.name}: ").append(e.src).append("\n${target.name}: ").append(e.tgt).append("\n\n")
+                append("</examples>\n\n")
+            }
             if (context.isNotEmpty()) {
                 append("<context>\n")
                 for ((src, tr) in context) {
@@ -235,18 +245,31 @@ class GeminiTranslator(
         }
 
         return JSONObject()
-            .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt(source, target)))))
+            .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt(source, target, profile)))))
             .put("contents", JSONArray().put(JSONObject().put("role", "user")
                 .put("parts", JSONArray().put(JSONObject().put("text", prompt)))))
             .put("generationConfig", generationConfig)
             .toString()
     }
 
-    private fun systemPrompt(source: Lang, target: Lang) = """
+    private fun systemPrompt(source: Lang, target: Lang, profile: Profile?) = buildString {
+        append(basePrompt(source, target))
+        if (profile != null && profile.context.isNotBlank()) {
+            append("\n\n<domain>\n").append(profile.context.trim()).append("\n</domain>")
+        }
+        if (profile != null && profile.glossary.isNotBlank()) {
+            append("\n\n<glossary note=\"preferred terms; each line gives the same term in several languages separated by '='. Use the matching term in ${target.name}\">\n")
+            append(profile.glossary.trim().take(6000)).append("\n</glossary>")
+        }
+    }
+
+    private fun basePrompt(source: Lang, target: Lang) = """
         You are a professional simultaneous (cabin) interpreter, translating a live speech from ${source.name} into ${target.name}.
         The speech reaches you as short fragments from automatic speech recognition, so a fragment may be an unfinished sentence, lack punctuation, or contain misrecognized words. The <context> block shows the fragments just before it.
         Translate only the text inside <fragment>, so that it continues smoothly from the previous translation. Say it the way a skilled interpreter would say it aloud: natural, spoken, idiomatic ${target.name} that keeps the speaker's meaning and tone, not a word-for-word rendering. Use forms of address that fit the context. Silently fix obvious recognition errors.
-        Reply with the translation only: no quotes, notes, labels or explanations. If the fragment holds only filler sounds, reply with nothing.
+        Use the <domain> description, the <glossary> terms and the <examples>, when given, to choose terminology and to work out what a misrecognized word was meant to be.
+        Write the whole reply in ${target.name} only. Never answer in another language, not even for greetings (do not output English unless ${target.name} is English); keep only codes, abbreviations and proper names as they are.
+        Reply with the translation only: no quotes, notes, labels or explanations. If the fragment holds only filler sounds or repeats text already translated, reply with nothing.
     """.trimIndent()
 
     fun shutdown() = pool.shutdownNow()

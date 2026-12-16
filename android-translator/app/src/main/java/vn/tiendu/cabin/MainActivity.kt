@@ -28,7 +28,7 @@ import java.util.Locale
 class MainActivity : AppCompatActivity() {
 
     /** One translated piece of speech. Touched only on the main thread. */
-    private class Segment(val src: String) {
+    private class Segment(val src: String, val srcTag: String, val tgtTag: String) {
         val text = StringBuilder()
         var done = false
         var error: String? = null
@@ -44,6 +44,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var svTarget: ScrollView
     private lateinit var btnMic: Button
     private lateinit var swSpeak: MaterialSwitch
+    private lateinit var spProfile: Spinner
+    private val profileStore by lazy { ProfileStore(prefs) }
+    private lateinit var profiles: MutableList<Profile>
+    private val activeProfile: Profile? get() = profiles.getOrNull(spProfile.selectedItemPosition)
 
     private val prefs by lazy { getSharedPreferences("cabin", MODE_PRIVATE) }
     private lateinit var recognizer: ContinuousRecognizer
@@ -78,6 +82,15 @@ class MainActivity : AppCompatActivity() {
         svTarget = findViewById(R.id.svTarget)
         btnMic = findViewById(R.id.btnMic)
         swSpeak = findViewById(R.id.swSpeak)
+        spProfile = findViewById(R.id.spProfile)
+        profiles = profileStore.load()
+        refreshProfileSpinner(profileStore.active)
+        spProfile.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) { profileStore.active = pos }
+            override fun onNothingSelected(p: AdapterView<*>?) {}
+        }
+        findViewById<Button>(R.id.btnProfile).setOnClickListener { activeProfile?.let { editProfile(it) } }
+        tvTarget.setOnLongClickListener { showCorrections(); true }
 
         for (sp in listOf(spSource, spTarget)) {
             sp.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, LANGUAGES)
@@ -186,7 +199,7 @@ class MainActivity : AppCompatActivity() {
         val tr = translator ?: return
         if (fragment.isBlank()) return
         val ctx = segments.takeLast(3).map { it.src to (if (it.done) it.text.toString() else null) }
-        val seg = Segment(fragment)
+        val seg = Segment(fragment, source.tag, target.tag)
         segments += seg
         if (sourceLog.isNotEmpty()) sourceLog.append(if (source.noSpaces) "" else " ")
         sourceLog.append(fragment)
@@ -200,7 +213,7 @@ class MainActivity : AppCompatActivity() {
                 renderTarget(); speakReady()
             }
         }, 25_000)
-        tr.translate(fragment, ctx, source, target,
+        tr.translate(fragment, ctx, source, target, activeProfile,
             onDelta = { d -> runOnUiThread { if (seg.error == null) { seg.text.append(d); renderTarget() } } },
             onDone = { runOnUiThread { if (!seg.done) { seg.done = true; renderTarget(); speakReady() } } },
             onError = { msg -> runOnUiThread {
@@ -319,6 +332,134 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("Huỷ", null)
             .show()
+    }
+
+    // ---------- context profiles ----------
+
+    private fun refreshProfileSpinner(select: Int) {
+        spProfile.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
+            profiles.map { if (it.examples.isEmpty()) it.name else "${it.name} (${it.examples.size} câu mẫu)" })
+        spProfile.setSelection(select.coerceIn(0, profiles.size - 1))
+    }
+
+    private fun saveProfiles(select: Int = spProfile.selectedItemPosition) {
+        profileStore.save(profiles)
+        refreshProfileSpinner(select)
+    }
+
+    private fun multiline(hintText: String, value: String, lines: Int) = EditText(this).apply {
+        hint = hintText
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        minLines = lines; maxLines = lines * 2
+        textSize = 13f
+        gravity = android.view.Gravity.TOP
+        setText(value)
+    }
+
+    private fun label(t: String) = TextView(this).apply { text = t; alpha = 0.7f; setPadding(0, 16, 0, 0) }
+
+    private fun editProfile(p: Profile) {
+        val pad = (16 * resources.displayMetrics.density).toInt()
+        val name = EditText(this).apply { setText(p.name); hint = "Tên bối cảnh" }
+        val ctx = multiline("Mô tả bối cảnh: ngành, chủ đề, cách xưng hô…", p.context, 4)
+        val glo = multiline("Mỗi dòng: thuật ngữ Việt = 한국어 = English", p.glossary, 6)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad / 2, pad, 0)
+            addView(name)
+            addView(label("Bối cảnh")); addView(ctx)
+            addView(label("Thuật ngữ")); addView(glo)
+            addView(label("Câu mẫu đã học: ${p.examples.size} (nhấn giữ phần dịch để thêm)"))
+        }
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Sửa bối cảnh")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Lưu") { _, _ ->
+                p.name = name.text.toString().ifBlank { "Bối cảnh" }
+                p.context = ctx.text.toString()
+                p.glossary = glo.text.toString()
+                saveProfiles()
+            }
+            .setNeutralButton("Thêm…") { _, _ -> profileMenu(p) }
+            .setNegativeButton("Huỷ", null)
+            .create()
+        dlg.show()
+    }
+
+    private fun profileMenu(p: Profile) {
+        val items = arrayOf("Tạo bối cảnh mới", "Nhân bản bối cảnh này", "Xuất (copy) bối cảnh này",
+            "Nhập bối cảnh từ clipboard", "Xem / xoá câu mẫu", "Xoá bối cảnh này", "Khôi phục bối cảnh XNK mẫu")
+        AlertDialog.Builder(this).setItems(items) { _, which ->
+            val clip = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            when (which) {
+                0 -> { profiles += Profile("Bối cảnh mới", "", ""); saveProfiles(profiles.size - 1); editProfile(profiles.last()) }
+                1 -> { profiles += Profile.fromJson(p.toJson()).also { it.name = p.name + " (bản sao)" }; saveProfiles(profiles.size - 1) }
+                2 -> {
+                    clip.setPrimaryClip(android.content.ClipData.newPlainText("profile", p.toJson().toString(2)))
+                    tvTrStatus.text = "Đã copy bối cảnh \"${p.name}\" — gửi cho người khác để họ nhập"
+                }
+                3 -> try {
+                    val text = clip.primaryClip?.getItemAt(0)?.coerceToText(this).toString()
+                    profiles += Profile.fromJson(org.json.JSONObject(text))
+                    saveProfiles(profiles.size - 1)
+                    tvTrStatus.text = "Đã nhập bối cảnh \"${profiles.last().name}\""
+                } catch (e: Exception) { tvTrStatus.text = "Clipboard không chứa bối cảnh hợp lệ" }
+                4 -> showExamples(p)
+                5 -> if (profiles.size > 1) {
+                    AlertDialog.Builder(this).setMessage("Xoá bối cảnh \"${p.name}\"?")
+                        .setPositiveButton("Xoá") { _, _ -> profiles.remove(p); saveProfiles(0) }
+                        .setNegativeButton("Huỷ", null).show()
+                }
+                6 -> { profiles.add(0, ProfileStore.XNK); saveProfiles(0) }
+            }
+        }.show()
+    }
+
+    private fun showExamples(p: Profile) {
+        if (p.examples.isEmpty()) { tvTrStatus.text = "Chưa có câu mẫu nào"; return }
+        val items = p.examples.map { "${it.src}\n→ ${it.tgt}" }.toTypedArray()
+        AlertDialog.Builder(this).setTitle("Chạm để xoá câu mẫu")
+            .setItems(items) { _, i ->
+                p.examples.removeAt(i); saveProfiles(); showExamples(p)
+            }
+            .setNegativeButton("Đóng", null).show()
+    }
+
+    /** Long-press on the translation: pick a recent piece, correct it, and teach the profile. */
+    private fun showCorrections() {
+        val recent = segments.filter { it.done && it.error == null && it.text.isNotBlank() }.takeLast(15).reversed()
+        if (recent.isEmpty()) { tvTrStatus.text = "Chưa có câu dịch nào để sửa"; return }
+        AlertDialog.Builder(this).setTitle("Chọn câu cần sửa")
+            .setItems(recent.map { "${it.src}\n→ ${it.text.toString().trim()}" }.toTypedArray()) { _, i ->
+                correct(recent[i])
+            }.show()
+    }
+
+    private fun correct(seg: Segment) {
+        val p = activeProfile ?: return
+        val pad = (16 * resources.displayMetrics.density).toInt()
+        val src = multiline("Câu gốc (sửa nếu máy nghe sai)", seg.src, 2)
+        val tgt = multiline("Bản dịch đúng", seg.text.toString().trim(), 3)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad / 2, pad, 0)
+            addView(label("Câu gốc")); addView(src)
+            addView(label("Bản dịch đúng")); addView(tgt)
+            addView(label("Lưu vào bối cảnh: ${p.name}"))
+        }
+        AlertDialog.Builder(this).setTitle("Sửa và dạy app")
+            .setView(box)
+            .setPositiveButton("Lưu") { _, _ ->
+                val s = src.text.toString().trim(); val t = tgt.text.toString().trim()
+                if (s.isEmpty() || t.isEmpty()) return@setPositiveButton
+                p.examples.removeAll { it.src.equals(s, ignoreCase = true) && it.srcTag == seg.srcTag && it.tgtTag == seg.tgtTag }
+                p.examples += Example(seg.srcTag, seg.tgtTag, s, t)
+                seg.text.setLength(0); seg.text.append(t)
+                renderTarget()
+                saveProfiles()
+                tvTrStatus.text = "Đã lưu câu mẫu vào \"${p.name}\" (${p.examples.size} câu)"
+            }
+            .setNegativeButton("Huỷ", null).show()
     }
 
     override fun onDestroy() {
