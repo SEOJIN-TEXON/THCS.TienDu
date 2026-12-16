@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:orientation="vertical" android:padding="12dp" android:fitsSystemWindows="true">
+
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="horizontal" android:gravity="center_vertical">
+        <Spinner android:id="@+id/spSource" android:layout_width="0dp"
+            android:layout_height="wrap_content" android:layout_weight="1" />
+        <Button android:id="@+id/btnSwap" style="?attr/materialIconButtonStyle"
+            android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="⇄" android:textSize="20sp" />
+        <Spinner android:id="@+id/spTarget" android:layout_width="0dp"
+            android:layout_height="wrap_content" android:layout_weight="1" />
+        <Button android:id="@+id/btnSettings" style="?attr/materialIconButtonStyle"
+            android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="⚙" android:textSize="20sp" />
+    </LinearLayout>
+
+    <TextView android:id="@+id/tvStatus" android:layout_width="match_parent"
+        android:layout_height="wrap_content" android:textSize="12sp"
+        android:alpha="0.6" android:paddingVertical="4dp" />
+
+    <ScrollView android:id="@+id/svSource" android:layout_width="match_parent"
+        android:layout_height="0dp" android:layout_weight="1">
+        <TextView android:id="@+id/tvSource" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:textSize="16sp"
+            android:alpha="0.75" android:textIsSelectable="true" />
+    </ScrollView>
+
+    <View android:layout_width="match_parent" android:layout_height="1dp"
+        android:layout_marginVertical="8dp" android:alpha="0.3"
+        android:background="?android:attr/textColorPrimary" />
+
+    <ScrollView android:id="@+id/svTarget" android:layout_width="match_parent"
+        android:layout_height="0dp" android:layout_weight="2">
+        <TextView android:id="@+id/tvTarget" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:textSize="22sp"
+            android:lineSpacingMultiplier="1.15" android:textIsSelectable="true" />
+    </ScrollView>
+
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="horizontal" android:gravity="center_vertical"
+        android:paddingTop="8dp">
+        <com.google.android.material.materialswitch.MaterialSwitch android:id="@+id/swSpeak"
+            android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="Đọc to  " />
+        <Button android:id="@+id/btnClear" style="?attr/materialButtonOutlinedStyle"
+            android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:layout_marginStart="8dp" android:text="Xoá" />
+        <Button android:id="@+id/btnMic" android:layout_width="0dp"
+            android:layout_height="64dp" android:layout_weight="1"
+            android:layout_marginStart="8dp" android:text="🎤  Bắt đầu" android:textSize="18sp" />
+    </LinearLayout>
+</LinearLayout>
