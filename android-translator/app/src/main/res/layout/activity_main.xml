@@ -21,6 +21,10 @@
         android:layout_height="wrap_content" android:textSize="12sp"
         android:alpha="0.6" android:paddingVertical="4dp" />
 
+    <TextView android:id="@+id/tvTrStatus" android:layout_width="match_parent"
+        android:layout_height="wrap_content" android:textSize="12sp"
+        android:alpha="0.8" android:paddingBottom="4dp" />
+
     <ScrollView android:id="@+id/svSource" android:layout_width="match_parent"
         android:layout_height="0dp" android:layout_weight="1">
         <TextView android:id="@+id/tvSource" android:layout_width="match_parent"

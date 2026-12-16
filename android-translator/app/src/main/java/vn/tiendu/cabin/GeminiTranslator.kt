@@ -32,7 +32,24 @@ class GeminiTranslator(
     @Volatile private var sendThinkingConfig = true
 
     init {
-        pool.execute { refreshModel() }
+        pool.execute { refreshModel(); selfTest() }
+    }
+
+    /** One tiny request so problems show up right after saving settings, not mid-speech. */
+    private fun selfTest() {
+        val (i, key) = nextKey() ?: return
+        try {
+            val sb = StringBuilder()
+            stream(key, buildBody("xin chào", emptyList(), LANGUAGES[1], LANGUAGES[0]), { sb.append(it) })
+            onInfo("✓ Dịch OK · $model · ${keys.size} key")
+        } catch (e: HttpError) {
+            if (e.code == 400 && sendThinkingConfig && e.body.contains("thinking", ignoreCase = true)) {
+                sendThinkingConfig = false; selfTest(); return
+            }
+            onInfo("✗ Key #${i + 1}, $model: HTTP ${e.code} ${e.googleMessage()}")
+        } catch (e: Exception) {
+            onInfo("✗ Không kết nối được Gemini: ${e.message ?: e.javaClass.simpleName}")
+        }
     }
 
     fun translate(
@@ -64,14 +81,15 @@ class GeminiTranslator(
                             onInfo("Key #${i + 1} hết lượt ${if (perDay) "trong ngày" else "tạm thời"}${switchText(i)}")
                         }
                         e.code == 503 || e.code == 500 -> Thread.sleep(800)
-                        e.code == 400 || e.code == 401 || e.code == 403 -> {
+                        e.code == 401 || e.code == 403 || e.body.contains("API_KEY_INVALID") ||
+                            e.body.contains("API key not valid", ignoreCase = true) -> {
                             rest(i, 365 * 24 * HOUR)
                             onInfo("Key #${i + 1} không hợp lệ (${e.code})${switchText(i)}")
                         }
-                        else -> { onError("HTTP ${e.code}"); return@execute }
+                        else -> { onError("HTTP ${e.code} ${e.googleMessage()}"); return@execute }
                     }
                 } catch (e: Exception) {
-                    if (attempts > 2) { onError(e.message ?: e.javaClass.simpleName); return@execute }
+                    if (attempts > 2) { onError("Mạng: ${e.message ?: e.javaClass.simpleName}"); return@execute }
                     Thread.sleep(500)
                 }
             }
@@ -150,7 +168,12 @@ class GeminiTranslator(
 
     // ---------- request ----------
 
-    private class HttpError(val code: Int, val body: String) : IOException("HTTP $code")
+    private class HttpError(val code: Int, val body: String) : IOException("HTTP $code") {
+        /** Google's error text, shortened for the status line. */
+        fun googleMessage(): String = try {
+            JSONObject(body).getJSONObject("error").optString("message")
+        } catch (e: Exception) { body }.take(160)
+    }
 
     private fun stream(key: String, body: String, onDelta: (String) -> Unit) {
         val conn = (URL("$BASE/models/$model:streamGenerateContent?alt=sse")
@@ -158,7 +181,7 @@ class GeminiTranslator(
             requestMethod = "POST"
             doOutput = true
             connectTimeout = 10_000
-            readTimeout = 30_000
+            readTimeout = 15_000
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("x-goog-api-key", key)
         }
@@ -204,7 +227,12 @@ class GeminiTranslator(
         }
         val generationConfig = JSONObject().put("temperature", 0.3)
         // Thinking off = lowest latency. Models that reject this get it dropped automatically.
-        if (sendThinkingConfig) generationConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+        if (sendThinkingConfig) {
+            val m = model
+            generationConfig.put("thinkingConfig",
+                if (m.contains("2.5") || m.contains("2.0")) JSONObject().put("thinkingBudget", 0)
+                else JSONObject().put("thinkingLevel", "minimal"))
+        }
 
         return JSONObject()
             .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt(source, target)))))

@@ -37,6 +37,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var spSource: Spinner
     private lateinit var spTarget: Spinner
     private lateinit var tvStatus: TextView
+    private lateinit var tvTrStatus: TextView
     private lateinit var tvSource: TextView
     private lateinit var tvTarget: TextView
     private lateinit var svSource: ScrollView
@@ -70,6 +71,7 @@ class MainActivity : AppCompatActivity() {
         spSource = findViewById(R.id.spSource)
         spTarget = findViewById(R.id.spTarget)
         tvStatus = findViewById(R.id.tvStatus)
+        tvTrStatus = findViewById(R.id.tvTrStatus)
         tvSource = findViewById(R.id.tvSource)
         tvTarget = findViewById(R.id.tvTarget)
         svSource = findViewById(R.id.svSource)
@@ -190,11 +192,20 @@ class MainActivity : AppCompatActivity() {
         sourceLog.append(fragment)
         renderTarget()
 
+        // Watchdog: never leave a piece stuck on "…".
+        tvTarget.postDelayed({
+            if (!seg.done && seg.text.isEmpty()) {
+                seg.done = true; seg.error = "timeout"
+                tvTrStatus.text = "✗ Gemini không trả lời sau 25 giây (mạng chậm hoặc key bị giới hạn)"
+                renderTarget(); speakReady()
+            }
+        }, 25_000)
         tr.translate(fragment, ctx, source, target,
-            onDelta = { d -> runOnUiThread { seg.text.append(d); renderTarget() } },
-            onDone = { runOnUiThread { seg.done = true; renderTarget(); speakReady() } },
+            onDelta = { d -> runOnUiThread { if (seg.error == null) { seg.text.append(d); renderTarget() } } },
+            onDone = { runOnUiThread { if (!seg.done) { seg.done = true; renderTarget(); speakReady() } } },
             onError = { msg -> runOnUiThread {
-                seg.done = true; seg.error = msg; tvStatus.text = "Lỗi dịch: $msg"; renderTarget(); speakReady()
+                if (seg.done) return@runOnUiThread
+                seg.done = true; seg.error = msg; tvTrStatus.text = "✗ Lỗi dịch: $msg"; renderTarget(); speakReady()
             } },
         )
     }
@@ -263,10 +274,10 @@ class MainActivity : AppCompatActivity() {
         val keys = savedKeys()
         val lite = prefs.getBoolean("lite", true)
         translator = if (keys.isEmpty()) null else GeminiTranslator(keys, lite) { msg ->
-            runOnUiThread { tvStatus.text = msg }
+            runOnUiThread { tvTrStatus.text = msg }
         }
-        tvStatus.text = if (keys.isEmpty()) "Nhập Gemini API key trong ⚙"
-        else "Đang tìm model Gemini mới nhất · ${keys.size} key"
+        tvTrStatus.text = if (keys.isEmpty()) "Nhập Gemini API key trong ⚙"
+        else "Đang kiểm tra key và tìm model Gemini mới nhất…"
     }
 
     private fun showSettings() {
