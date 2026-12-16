@@ -229,7 +229,10 @@ class MainActivity : AppCompatActivity() {
         )
         rebuildTranslator()
         if (translator == null) showSettings()
+        updater.check(manual = false)
     }
+
+    private val updater by lazy { Updater(this) { tvStatus.text = it } }
 
     private fun updateModeHint() {
         tvModeHint.text = if (audioMode)
@@ -482,7 +485,8 @@ class MainActivity : AppCompatActivity() {
             addView(group)
         }
         AlertDialog.Builder(this)
-            .setTitle("Cài đặt")
+            .setTitle("Cài đặt · phiên bản ${BuildConfig.VERSION_NAME}")
+            .setNeutralButton("Kiểm tra cập nhật") { _, _ -> updater.check(manual = true) }
             .setView(box)
             .setPositiveButton("Lưu") { _, _ ->
                 val keys = keyInput.text.toString().split('\n', ',', ' ', ';')
