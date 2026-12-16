@@ -1,70 +1,101 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent" android:layout_height="match_parent"
-    android:orientation="vertical" android:padding="12dp" android:fitsSystemWindows="true">
+    android:orientation="vertical" android:fitsSystemWindows="true"
+    android:background="@color/background">
 
+    <!-- Top panel: languages, context, mode -->
     <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:orientation="horizontal" android:gravity="center_vertical">
-        <Spinner android:id="@+id/spSource" android:layout_width="0dp"
-            android:layout_height="wrap_content" android:layout_weight="1" />
-        <Button android:id="@+id/btnSwap" style="?attr/materialIconButtonStyle"
-            android:layout_width="wrap_content" android:layout_height="wrap_content"
-            android:text="⇄" android:textSize="20sp" />
-        <Spinner android:id="@+id/spTarget" android:layout_width="0dp"
-            android:layout_height="wrap_content" android:layout_weight="1" />
-        <Button android:id="@+id/btnSettings" style="?attr/materialIconButtonStyle"
-            android:layout_width="wrap_content" android:layout_height="wrap_content"
-            android:text="⚙" android:textSize="20sp" />
+        android:orientation="vertical" android:background="@color/surface"
+        android:elevation="3dp" android:paddingHorizontal="12dp" android:paddingTop="6dp"
+        android:paddingBottom="10dp">
+
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="horizontal" android:gravity="center_vertical">
+            <Spinner android:id="@+id/spSource" android:layout_width="0dp"
+                android:layout_height="48dp" android:layout_weight="1" />
+            <Button android:id="@+id/btnSwap" style="?attr/materialIconButtonStyle"
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="⇄" android:textSize="22sp" android:textColor="@color/primary" />
+            <Spinner android:id="@+id/spTarget" android:layout_width="0dp"
+                android:layout_height="48dp" android:layout_weight="1" />
+            <Button android:id="@+id/btnSettings" style="?attr/materialIconButtonStyle"
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="⚙" android:textSize="22sp" android:textColor="@color/text_soft" />
+        </LinearLayout>
+
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="horizontal" android:gravity="center_vertical">
+            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="📚 Bối cảnh" android:textColor="@color/text_soft" android:textSize="13sp" />
+            <Spinner android:id="@+id/spProfile" android:layout_width="0dp"
+                android:layout_height="44dp" android:layout_weight="1" />
+            <Button android:id="@+id/btnProfile" style="?attr/materialIconButtonStyle"
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="✎" android:textSize="18sp" android:textColor="@color/primary" />
+        </LinearLayout>
+
+        <com.google.android.material.button.MaterialButtonToggleGroup
+            android:id="@+id/tgMode" android:layout_width="match_parent"
+            android:layout_height="wrap_content" app:singleSelection="true"
+            app:selectionRequired="true">
+            <Button android:id="@+id/btnModeFast" style="?attr/materialButtonOutlinedStyle"
+                android:layout_width="0dp" android:layout_height="wrap_content"
+                android:layout_weight="1" android:text="⚡ Nhanh" />
+            <Button android:id="@+id/btnModeAudio" style="?attr/materialButtonOutlinedStyle"
+                android:layout_width="0dp" android:layout_height="wrap_content"
+                android:layout_weight="1" android:text="🎧 Gemini nghe" />
+        </com.google.android.material.button.MaterialButtonToggleGroup>
+
+        <TextView android:id="@+id/tvModeHint" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:textSize="12sp"
+            android:textColor="@color/text_soft" />
     </LinearLayout>
 
+    <!-- Status -->
     <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:orientation="horizontal" android:gravity="center_vertical">
-        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
-            android:text="Bối cảnh:" android:alpha="0.7" />
-        <Spinner android:id="@+id/spProfile" android:layout_width="0dp"
-            android:layout_height="wrap_content" android:layout_weight="1" />
-        <Button android:id="@+id/btnProfile" style="?attr/materialIconButtonStyle"
-            android:layout_width="wrap_content" android:layout_height="wrap_content"
-            android:text="✎" android:textSize="18sp" />
+        android:orientation="vertical" android:paddingHorizontal="14dp" android:paddingTop="8dp">
+        <TextView android:id="@+id/tvStatus" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:textSize="12sp"
+            android:textColor="@color/text_soft" />
+        <TextView android:id="@+id/tvTrStatus" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:textSize="12sp"
+            android:textColor="@color/text_soft" />
+        <ProgressBar android:id="@+id/pbLevel" style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent" android:layout_height="6dp"
+            android:layout_marginTop="4dp" android:max="100" android:progress="0"
+            android:visibility="gone" />
     </LinearLayout>
 
-    <TextView android:id="@+id/tvStatus" android:layout_width="match_parent"
-        android:layout_height="wrap_content" android:textSize="12sp"
-        android:alpha="0.6" android:paddingVertical="4dp" />
-
-    <TextView android:id="@+id/tvTrStatus" android:layout_width="match_parent"
-        android:layout_height="wrap_content" android:textSize="12sp"
-        android:alpha="0.8" android:paddingBottom="4dp" />
-
-    <ScrollView android:id="@+id/svSource" android:layout_width="match_parent"
-        android:layout_height="0dp" android:layout_weight="1">
-        <TextView android:id="@+id/tvSource" android:layout_width="match_parent"
-            android:layout_height="wrap_content" android:textSize="16sp"
-            android:alpha="0.75" android:textIsSelectable="true" />
+    <!-- Conversation -->
+    <ScrollView android:id="@+id/svConversation" android:layout_width="match_parent"
+        android:layout_height="0dp" android:layout_weight="1" android:paddingHorizontal="10dp"
+        android:clipToPadding="false">
+        <LinearLayout android:id="@+id/llConversation" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:orientation="vertical"
+            android:paddingVertical="6dp" />
     </ScrollView>
 
-    <View android:layout_width="match_parent" android:layout_height="1dp"
-        android:layout_marginVertical="8dp" android:alpha="0.3"
-        android:background="?android:attr/textColorPrimary" />
+    <TextView android:id="@+id/tvLive" android:layout_width="match_parent"
+        android:layout_height="wrap_content" android:paddingHorizontal="16dp"
+        android:paddingVertical="6dp" android:textSize="15sp" android:textStyle="italic"
+        android:textColor="@color/text_soft" android:background="@color/primary_container"
+        android:visibility="gone" />
 
-    <ScrollView android:id="@+id/svTarget" android:layout_width="match_parent"
-        android:layout_height="0dp" android:layout_weight="2">
-        <TextView android:id="@+id/tvTarget" android:layout_width="match_parent"
-            android:layout_height="wrap_content" android:textSize="22sp"
-            android:lineSpacingMultiplier="1.15" />
-    </ScrollView>
-
+    <!-- Bottom bar -->
     <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
         android:orientation="horizontal" android:gravity="center_vertical"
-        android:paddingTop="8dp">
+        android:background="@color/surface" android:elevation="6dp"
+        android:paddingHorizontal="12dp" android:paddingVertical="10dp">
         <com.google.android.material.materialswitch.MaterialSwitch android:id="@+id/swSpeak"
             android:layout_width="wrap_content" android:layout_height="wrap_content"
-            android:text="Đọc to  " />
+            android:text="🔊 " />
         <Button android:id="@+id/btnClear" style="?attr/materialButtonOutlinedStyle"
             android:layout_width="wrap_content" android:layout_height="wrap_content"
-            android:layout_marginStart="8dp" android:text="Xoá" />
+            android:layout_marginStart="6dp" android:text="Xoá" />
         <Button android:id="@+id/btnMic" android:layout_width="0dp"
-            android:layout_height="64dp" android:layout_weight="1"
+            android:layout_height="60dp" android:layout_weight="1"
             android:layout_marginStart="8dp" android:text="🎤  Bắt đầu" android:textSize="18sp" />
     </LinearLayout>
 </LinearLayout>

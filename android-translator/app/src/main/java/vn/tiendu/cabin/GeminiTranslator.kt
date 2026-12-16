@@ -1,5 +1,6 @@
 package vn.tiendu.cabin
 
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -7,14 +8,17 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
 
+/** One speaker turn returned by "Gemini listens" mode. */
+data class HeardItem(val speaker: Int, val lang: String, val source: String, val translation: String)
+
 /**
- * Streams translations of speech fragments from the Gemini API free tier.
+ * Talks to the Gemini API free tier.
  *
- * - On start it lists the models the key can use and picks the newest stable
- *   Flash-Lite (or Flash) text model, so retired model names never break the app.
- * - It rotates through several API keys: when one runs out of free quota (429) or is
- *   rejected, it rests that key and moves on to the next.
- * - Fragments are translated in parallel (up to 3 in flight); the caller keeps order.
+ * - Picks the newest stable Flash-Lite (or Flash) model the key can use, on start.
+ * - Rotates through several API keys when one runs out of free quota.
+ * - Text mode: streams the translation of a recognized fragment.
+ * - Audio mode: sends a recorded utterance; Gemini transcribes, separates speakers and
+ *   translates in both directions of the language pair.
  */
 class GeminiTranslator(
     keys: List<String>,
@@ -35,22 +39,7 @@ class GeminiTranslator(
         pool.execute { refreshModel(); selfTest() }
     }
 
-    /** One tiny request so problems show up right after saving settings, not mid-speech. */
-    private fun selfTest() {
-        val (i, key) = nextKey() ?: return
-        try {
-            val sb = StringBuilder()
-            stream(key, buildBody("xin chào", emptyList(), LANGUAGES[1], LANGUAGES[0], null), { sb.append(it) })
-            onInfo("✓ Dịch OK · $model · ${keys.size} key")
-        } catch (e: HttpError) {
-            if (e.code == 400 && sendThinkingConfig && e.body.contains("thinking", ignoreCase = true)) {
-                sendThinkingConfig = false; selfTest(); return
-            }
-            onInfo("✗ Key #${i + 1}, $model: HTTP ${e.code} ${e.googleMessage()}")
-        } catch (e: Exception) {
-            onInfo("✗ Không kết nối được Gemini: ${e.message ?: e.javaClass.simpleName}")
-        }
-    }
+    // ---------- public API ----------
 
     fun translate(
         fragment: String,
@@ -61,44 +50,99 @@ class GeminiTranslator(
         onDelta: (String) -> Unit,
         onDone: () -> Unit,
         onError: (String) -> Unit,
-    ) {
-        pool.execute {
-            var attempts = 0
-            var refreshed = false
-            while (attempts++ < keys.size * 2 + 4) {
-                val (i, key) = nextKey() ?: run { onError("Tất cả key đều hết lượt, thử lại sau ít phút"); return@execute }
-                try {
-                    stream(key, buildBody(fragment, context, source, target, profile), onDelta)
-                    onDone()
-                    return@execute
-                } catch (e: HttpError) {
-                    when {
-                        e.code == 400 && sendThinkingConfig && e.body.contains("thinking", ignoreCase = true) ->
-                            sendThinkingConfig = false
-                        e.code == 404 && !refreshed -> { refreshed = true; refreshModel(key) }
-                        e.code == 429 -> {
-                            val perDay = e.body.contains("PerDay", ignoreCase = true)
-                            rest(i, if (perDay) 6 * HOUR else MINUTE)
-                            onInfo("Key #${i + 1} hết lượt ${if (perDay) "trong ngày" else "tạm thời"}${switchText(i)}")
-                        }
-                        e.code == 503 || e.code == 500 -> Thread.sleep(800)
-                        e.code == 401 || e.code == 403 || e.body.contains("API_KEY_INVALID") ||
-                            e.body.contains("API key not valid", ignoreCase = true) -> {
-                            rest(i, 365 * 24 * HOUR)
-                            onInfo("Key #${i + 1} không hợp lệ (${e.code})${switchText(i)}")
-                        }
-                        else -> { onError("HTTP ${e.code} ${e.googleMessage()}"); return@execute }
-                    }
-                } catch (e: Exception) {
-                    if (attempts > 2) { onError("Mạng: ${e.message ?: e.javaClass.simpleName}"); return@execute }
-                    Thread.sleep(500)
-                }
-            }
-            onError("Không dịch được sau nhiều lần thử")
+    ) = pool.execute {
+        runWithKeys(onError) { key ->
+            val body = request(
+                systemPrompt(textRules(source, target), profile, target),
+                listOf(textPart(textPrompt(fragment, context, source, target, profile))),
+                json = false,
+            )
+            stream(key, body, onDelta)
+            onDone()
         }
     }
 
-    // ---------- keys ----------
+    fun translateAudio(
+        wav: ByteArray,
+        history: List<String>,
+        source: Lang,
+        target: Lang,
+        profile: Profile?,
+        onResult: (List<HeardItem>) -> Unit,
+        onError: (String) -> Unit,
+    ) = pool.execute {
+        val b64 = Base64.encodeToString(wav, Base64.NO_WRAP)
+        runWithKeys(onError) { key ->
+            val prompt = buildString {
+                val ex = profile?.relevantExamples(history.joinToString(" "), source, target).orEmpty()
+                if (ex.isNotEmpty()) {
+                    append("<examples note=\"approved translations by this user; follow their wording\">\n")
+                    ex.forEach { append(it.src).append("\n→ ").append(it.tgt).append("\n\n") }
+                    append("</examples>\n\n")
+                }
+                if (history.isNotEmpty()) {
+                    append("<transcript note=\"what was said just before this clip\">\n")
+                    history.forEach { append(it).append('\n') }
+                    append("</transcript>\n\n")
+                }
+                append("Transcribe and translate the attached audio clip.")
+            }
+            val body = request(
+                systemPrompt(audioRules(source, target), profile, target),
+                listOf(textPart(prompt), JSONObject().put("inline_data",
+                    JSONObject().put("mime_type", "audio/wav").put("data", b64))),
+                json = true,
+            )
+            val text = generate(key, body)
+            val arr = try { JSONArray(text.trim()) } catch (e: Exception) {
+                JSONObject(text.trim()).optJSONArray("items") ?: JSONArray()
+            }
+            onResult((0 until arr.length()).map { arr.getJSONObject(it) }.map {
+                HeardItem(it.optInt("speaker", 1), it.optString("lang"),
+                    it.optString("source").trim(), it.optString("translation").trim())
+            }.filter { it.source.isNotEmpty() || it.translation.isNotEmpty() })
+        }
+    }
+
+    fun shutdown() = pool.shutdownNow()
+
+    // ---------- retries and key rotation ----------
+
+    private fun runWithKeys(onError: (String) -> Unit, call: (String) -> Unit) {
+        var attempts = 0
+        var refreshed = false
+        while (attempts++ < keys.size * 2 + 4) {
+            val (i, key) = nextKey() ?: run { onError("Tất cả key đều hết lượt, thử lại sau ít phút"); return }
+            try {
+                call(key)
+                return
+            } catch (e: HttpError) {
+                when {
+                    e.code == 400 && sendThinkingConfig && e.body.contains("thinking", ignoreCase = true) ->
+                        sendThinkingConfig = false
+                    e.code == 404 && !refreshed -> { refreshed = true; refreshModel(key) }
+                    e.code == 429 -> {
+                        val perDay = e.body.contains("PerDay", ignoreCase = true)
+                        rest(i, if (perDay) 6 * HOUR else MINUTE)
+                        onInfo("Key #${i + 1} hết lượt ${if (perDay) "trong ngày" else "tạm thời"}${switchText(i)}")
+                    }
+                    e.code == 503 || e.code == 500 -> Thread.sleep(800)
+                    e.code == 401 || e.code == 403 || e.body.contains("API_KEY_INVALID") ||
+                        e.body.contains("API key not valid", ignoreCase = true) -> {
+                        rest(i, 365 * 24 * HOUR)
+                        onInfo("Key #${i + 1} không hợp lệ (${e.code})${switchText(i)}")
+                    }
+                    else -> { onError("HTTP ${e.code} ${e.googleMessage()}"); return }
+                }
+            } catch (e: InterruptedException) {
+                return
+            } catch (e: Exception) {
+                if (attempts > 2) { onError("Mạng: ${e.message ?: e.javaClass.simpleName}"); return }
+                Thread.sleep(500)
+            }
+        }
+        onError("Không dịch được sau nhiều lần thử")
+    }
 
     private fun switchText(i: Int): String {
         val now = System.currentTimeMillis()
@@ -128,9 +172,8 @@ class GeminiTranslator(
         return null
     }
 
-    // ---------- model choice ----------
+    // ---------- model choice and self-test ----------
 
-    /** Picks the newest stable Flash-Lite / Flash text model this key can use. */
     private fun refreshModel(key: String = keys.first()) {
         val names = try { listModels(key) } catch (e: Exception) { return } ?: return
         val text = names.filter { n ->
@@ -145,18 +188,27 @@ class GeminiTranslator(
         val lite = text.filter { it.contains("lite") }
         val full = text.filterNot { it.contains("lite") }
         val picked = (if (preferLite) best(lite) ?: best(full) else best(full) ?: best(lite)) ?: return
-        if (picked != model) {
-            model = picked
-            sendThinkingConfig = true
+        if (picked != model) { model = picked; sendThinkingConfig = true }
+    }
+
+    private fun selfTest() {
+        val (i, key) = nextKey() ?: return
+        try {
+            val body = request(textRules(LANGUAGES[1], LANGUAGES[0]), listOf(textPart("<fragment>xin chào</fragment>")), json = false)
+            stream(key, body) {}
+            onInfo("✓ Sẵn sàng · $model · ${keys.size} key")
+        } catch (e: HttpError) {
+            if (e.code == 400 && sendThinkingConfig && e.body.contains("thinking", ignoreCase = true)) {
+                sendThinkingConfig = false; selfTest(); return
+            }
+            onInfo("✗ Key #${i + 1}, $model: HTTP ${e.code} ${e.googleMessage()}")
+        } catch (e: Exception) {
+            onInfo("✗ Không kết nối được Gemini: ${e.message ?: e.javaClass.simpleName}")
         }
-        onInfo("Sẵn sàng · $picked · ${keys.size} key")
     }
 
     private fun listModels(key: String): List<String>? {
-        val conn = (URL("$BASE/models?pageSize=200").openConnection() as HttpURLConnection).apply {
-            connectTimeout = 10_000; readTimeout = 15_000
-            setRequestProperty("x-goog-api-key", key)
-        }
+        val conn = open("$BASE/models?pageSize=200", key)
         try {
             if (conn.responseCode != 200) return null
             val arr = JSONObject(conn.inputStream.bufferedReader().readText()).optJSONArray("models") ?: return null
@@ -167,118 +219,163 @@ class GeminiTranslator(
         } finally { conn.disconnect() }
     }
 
-    // ---------- request ----------
+    // ---------- HTTP ----------
 
     private class HttpError(val code: Int, val body: String) : IOException("HTTP $code") {
-        /** Google's error text, shortened for the status line. */
         fun googleMessage(): String = try {
             JSONObject(body).getJSONObject("error").optString("message")
         } catch (e: Exception) { body }.take(160)
     }
 
-    private fun stream(key: String, body: String, onDelta: (String) -> Unit) {
-        val conn = (URL("$BASE/models/$model:streamGenerateContent?alt=sse")
-            .openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
+    private fun open(url: String, key: String, readTimeoutMs: Int = 15_000) =
+        (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 10_000
-            readTimeout = 15_000
-            setRequestProperty("Content-Type", "application/json")
+            readTimeout = readTimeoutMs
             setRequestProperty("x-goog-api-key", key)
         }
-        try {
-            conn.outputStream.use { it.write(body.toByteArray()) }
-            val code = conn.responseCode
-            if (code != 200) throw HttpError(code, conn.errorStream?.bufferedReader()?.readText().orEmpty())
-            conn.inputStream.bufferedReader().useLines { lines ->
-                for (line in lines) {
-                    if (!line.startsWith("data:")) continue
-                    val parts = JSONObject(line.removePrefix("data:").trim())
-                        .optJSONArray("candidates")?.optJSONObject(0)
-                        ?.optJSONObject("content")?.optJSONArray("parts") ?: continue
-                    for (i in 0 until parts.length()) {
-                        val p = parts.getJSONObject(i)
-                        if (p.optBoolean("thought")) continue
-                        val t = p.optString("text")
-                        if (t.isNotEmpty()) onDelta(t)
-                    }
-                }
-            }
-        } finally {
+
+    private fun post(url: String, key: String, body: String, readTimeoutMs: Int): HttpURLConnection {
+        val conn = open(url, key, readTimeoutMs)
+        conn.requestMethod = "POST"
+        conn.doOutput = true
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.outputStream.use { it.write(body.toByteArray()) }
+        val code = conn.responseCode
+        if (code != 200) {
+            val err = conn.errorStream?.bufferedReader()?.readText().orEmpty()
             conn.disconnect()
+            throw HttpError(code, err)
+        }
+        return conn
+    }
+
+    private fun textOf(response: JSONObject, onText: (String) -> Unit) {
+        val parts = response.optJSONArray("candidates")?.optJSONObject(0)
+            ?.optJSONObject("content")?.optJSONArray("parts") ?: return
+        for (i in 0 until parts.length()) {
+            val p = parts.getJSONObject(i)
+            if (p.optBoolean("thought")) continue
+            val t = p.optString("text")
+            if (t.isNotEmpty()) onText(t)
         }
     }
 
-    private fun buildBody(
+    private fun stream(key: String, body: String, onDelta: (String) -> Unit) {
+        val conn = post("$BASE/models/$model:streamGenerateContent?alt=sse", key, body, 15_000)
+        try {
+            conn.inputStream.bufferedReader().useLines { lines ->
+                for (line in lines) {
+                    if (line.startsWith("data:")) textOf(JSONObject(line.removePrefix("data:").trim()), onDelta)
+                }
+            }
+        } finally { conn.disconnect() }
+    }
+
+    private fun generate(key: String, body: String): String {
+        val conn = post("$BASE/models/$model:generateContent", key, body, 40_000)
+        try {
+            val sb = StringBuilder()
+            textOf(JSONObject(conn.inputStream.bufferedReader().readText())) { sb.append(it) }
+            return sb.toString()
+        } finally { conn.disconnect() }
+    }
+
+    // ---------- prompts ----------
+
+    private fun textPart(t: String) = JSONObject().put("text", t)
+
+    private fun request(system: String, parts: List<JSONObject>, json: Boolean): String {
+        val gen = JSONObject().put("temperature", 0.3)
+        if (sendThinkingConfig) {
+            val m = model
+            gen.put("thinkingConfig",
+                if (m.contains("2.5") || m.contains("2.0")) JSONObject().put("thinkingBudget", 0)
+                else JSONObject().put("thinkingLevel", "minimal"))
+        }
+        if (json) {
+            gen.put("responseMimeType", "application/json")
+            gen.put("responseSchema", JSONObject().put("type", "ARRAY").put("items", JSONObject()
+                .put("type", "OBJECT")
+                .put("properties", JSONObject()
+                    .put("speaker", JSONObject().put("type", "INTEGER"))
+                    .put("lang", JSONObject().put("type", "STRING"))
+                    .put("source", JSONObject().put("type", "STRING"))
+                    .put("translation", JSONObject().put("type", "STRING")))
+                .put("required", JSONArray(listOf("speaker", "lang", "source", "translation")))))
+        }
+        return JSONObject()
+            .put("systemInstruction", JSONObject().put("parts", JSONArray().put(textPart(system))))
+            .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", JSONArray(parts))))
+            .put("generationConfig", gen)
+            .toString()
+    }
+
+    private fun systemPrompt(rules: String, profile: Profile?, target: Lang) = buildString {
+        append(rules)
+        if (profile != null && profile.context.isNotBlank()) {
+            append("\n\n<domain>\n").append(profile.context.trim()).append("\n</domain>")
+        }
+        if (profile != null && profile.glossary.isNotBlank()) {
+            append("\n\n<glossary note=\"preferred terms; each line gives the same term in several languages separated by '='. Use the term in the language you are writing\">\n")
+            append(profile.glossary.trim().take(6000)).append("\n</glossary>")
+        }
+    }
+
+    private fun textPrompt(
         fragment: String,
         context: List<Pair<String, String?>>,
         source: Lang,
         target: Lang,
         profile: Profile?,
-    ): String {
-        val prompt = buildString {
-            val examples = profile?.relevantExamples(
-                fragment + " " + context.joinToString(" ") { it.first }, source, target
-            ).orEmpty()
-            if (examples.isNotEmpty()) {
-                append("<examples note=\"approved translations by this user; follow their wording and style\">\n")
-                for (e in examples) append("${source.name}: ").append(e.src).append("\n${target.name}: ").append(e.tgt).append("\n\n")
-                append("</examples>\n\n")
-            }
-            if (context.isNotEmpty()) {
-                append("<context>\n")
-                for ((src, tr) in context) {
-                    append("${source.name}: ").append(src).append('\n')
-                    if (tr != null) append("${target.name}: ").append(tr).append('\n')
-                }
-                append("</context>\n\n")
-            }
-            append("<fragment>").append(fragment).append("</fragment>")
+    ) = buildString {
+        val examples = profile?.relevantExamples(
+            fragment + " " + context.joinToString(" ") { it.first }, source, target
+        ).orEmpty()
+        if (examples.isNotEmpty()) {
+            append("<examples note=\"approved translations by this user; follow their wording and style\">\n")
+            for (e in examples) append("${source.name}: ").append(e.src).append("\n${target.name}: ").append(e.tgt).append("\n\n")
+            append("</examples>\n\n")
         }
-        val generationConfig = JSONObject().put("temperature", 0.3)
-        // Thinking off = lowest latency. Models that reject this get it dropped automatically.
-        if (sendThinkingConfig) {
-            val m = model
-            generationConfig.put("thinkingConfig",
-                if (m.contains("2.5") || m.contains("2.0")) JSONObject().put("thinkingBudget", 0)
-                else JSONObject().put("thinkingLevel", "minimal"))
+        if (context.isNotEmpty()) {
+            append("<context>\n")
+            for ((src, tr) in context) {
+                append("${source.name}: ").append(src).append('\n')
+                if (tr != null) append("${target.name}: ").append(tr).append('\n')
+            }
+            append("</context>\n\n")
         }
-
-        return JSONObject()
-            .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt(source, target, profile)))))
-            .put("contents", JSONArray().put(JSONObject().put("role", "user")
-                .put("parts", JSONArray().put(JSONObject().put("text", prompt)))))
-            .put("generationConfig", generationConfig)
-            .toString()
+        append("<fragment>").append(fragment).append("</fragment>")
     }
 
-    private fun systemPrompt(source: Lang, target: Lang, profile: Profile?) = buildString {
-        append(basePrompt(source, target))
-        if (profile != null && profile.context.isNotBlank()) {
-            append("\n\n<domain>\n").append(profile.context.trim()).append("\n</domain>")
-        }
-        if (profile != null && profile.glossary.isNotBlank()) {
-            append("\n\n<glossary note=\"preferred terms; each line gives the same term in several languages separated by '='. Use the matching term in ${target.name}\">\n")
-            append(profile.glossary.trim().take(6000)).append("\n</glossary>")
-        }
-    }
-
-    private fun basePrompt(source: Lang, target: Lang) = """
-        You are a professional simultaneous (cabin) interpreter, translating a live speech from ${source.name} into ${target.name}.
-        The speech reaches you as short fragments from automatic speech recognition, so a fragment may be an unfinished sentence, lack punctuation, or contain misrecognized words. The <context> block shows the fragments just before it.
-        Translate only the text inside <fragment>, so that it continues smoothly from the previous translation. Say it the way a skilled interpreter would say it aloud: natural, spoken, idiomatic ${target.name} that keeps the speaker's meaning and tone, not a word-for-word rendering. Use forms of address that fit the context. Silently fix obvious recognition errors.
-        Use the <domain> description, the <glossary> terms and the <examples>, when given, to choose terminology and to work out what a misrecognized word was meant to be.
-        Write the whole reply in ${target.name} only. Never answer in another language, not even for greetings (do not output English unless ${target.name} is English); keep only codes, abbreviations and proper names as they are.
-        Reply with the translation only: no quotes, notes, labels or explanations. If the fragment holds only filler sounds or repeats text already translated, reply with nothing.
+    private val sharedRules = """
+        People in this conversation often mix English into their speech: Vietnamese–English and Korean–English code-switching inside one sentence is normal (e.g. "lô hàng này check invoice chưa", "이거 BOM 확인했어요?"). Understand the mixed sentence as a whole and translate its full meaning. Keep English technical terms, codes and abbreviations that professionals in the target language also use (BOM, invoice, B/L, HS, FOB…); translate the other English words.
+        Use the <domain> description, the <glossary> terms and the <examples>, when given, to choose terminology and to work out what a misheard word was meant to be.
     """.trimIndent()
 
-    fun shutdown() = pool.shutdownNow()
+    private fun textRules(source: Lang, target: Lang) = """
+        You are a professional simultaneous (cabin) interpreter, translating a live conversation from ${source.name} into ${target.name}.
+        The speech reaches you as short fragments from automatic speech recognition, so a fragment may be an unfinished sentence, lack punctuation, or contain misrecognized words. Several people may be talking. The <context> block shows the fragments just before it.
+        Translate only the text inside <fragment>, so that it continues smoothly from the previous translation. Say it the way a skilled interpreter would say it aloud: natural, spoken, idiomatic ${target.name} that keeps the speaker's meaning and tone, not a word-for-word rendering. Use forms of address that fit the context. Silently fix obvious recognition errors.
+        SHARED_RULES
+        Write the whole reply in ${target.name} only (keeping the professional terms above). Never answer in another language, not even for greetings.
+        Reply with the translation only: no quotes, notes, labels or explanations. If the fragment holds only filler sounds or repeats text already translated, reply with nothing.
+    """.trimIndent().replace("SHARED_RULES", sharedRules)
+
+    private fun audioRules(a: Lang, b: Lang) = """
+        You are a professional interpreter listening to a short audio clip cut from a live conversation between ${a.name} and ${b.name} speakers. Several people may talk, sometimes over each other.
+        For each speaker turn in the clip, in the order spoken:
+        - speaker: a number for the voice. Use the numbers from <transcript> when it is clearly the same person (same voice, same language, continuing the same thought); give a new voice the next unused number. Split the clip into separate turns whenever the voice changes.
+        - lang: the main language of the turn as a short code ("${a.tag.take(2)}", "${b.tag.take(2)}", "en", …).
+        - source: exactly what was said, in the language(s) spoken, including mixed-in English words. Fix obvious mishearings using the context.
+        - translation: if the turn is mainly ${b.name}, translate it into ${a.name}; otherwise translate it into ${b.name}. Natural, spoken, idiomatic, like a skilled interpreter, not word-for-word.
+        SHARED_RULES
+        Return a JSON array of turns. Leave out background noise, music, coughs and filler sounds. If nothing intelligible was said, return [].
+    """.trimIndent().replace("SHARED_RULES", sharedRules)
 
     companion object {
         private const val BASE = "https://generativelanguage.googleapis.com/v1beta"
         private const val MINUTE = 60_000L
         private const val HOUR = 60 * MINUTE
-        // Used only until the model list arrives.
         const val ALIAS_LITE = "gemini-flash-lite-latest"
         const val ALIAS_FLASH = "gemini-flash-latest"
     }

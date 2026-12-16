@@ -2,6 +2,10 @@ package vn.tiendu.cabin
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
@@ -13,6 +17,7 @@ import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
@@ -22,67 +27,166 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.materialswitch.MaterialSwitch
 import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
-    /** One translated piece of speech. Touched only on the main thread. */
-    private class Segment(val src: String, val srcTag: String, val tgtTag: String) {
+    /** One translated piece of text. Touched only on the main thread. */
+    private class Seg(val src: String) {
         val text = StringBuilder()
         var done = false
         var error: String? = null
     }
 
+    /** One bubble in the conversation: an utterance by one speaker and its translation. */
+    private inner class Card(var speaker: Int, var srcTag: String, var tgtTag: String) {
+        val segs = mutableListOf<Seg>()
+        var closed = false
+        var pending = false          // audio sent, waiting for Gemini
+        var error: String? = null
+        val view = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(12))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(5), 0, dp(5)) }
+        }
+        val tvHead = TextView(this@MainActivity).apply { textSize = 12f; typeface = Typeface.DEFAULT_BOLD }
+        val tvSrc = TextView(this@MainActivity).apply {
+            textSize = 15f; setTextColor(ContextCompat.getColor(context, R.color.text_soft)); setPadding(0, dp(4), 0, 0)
+        }
+        val tvTr = TextView(this@MainActivity).apply {
+            textSize = 21f; setLineSpacing(0f, 1.12f); setPadding(0, dp(4), 0, 0)
+        }
+
+        init {
+            view.addView(tvHead); view.addView(tvSrc); view.addView(tvTr)
+            view.setOnLongClickListener { correct(this); true }
+        }
+
+        val complete get() = closed && !pending && segs.all { it.done }
+
+        fun srcText() = segs.joinToString(if (noSpacesTag(srcTag)) "" else " ") { it.src }
+
+        fun trText() = segs.joinToString(if (noSpacesTag(tgtTag)) "" else " ") { s ->
+            when {
+                s.error != null -> "[⚠]"
+                s.text.isEmpty() && !s.done -> "…"
+                else -> s.text.toString().trim()
+            }
+        }
+
+        fun render() {
+            val color = speakerColor(speaker)
+            view.background = GradientDrawable().apply {
+                setColor(Color.WHITE)
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(2), (color and 0x00FFFFFF) or 0x55000000)
+            }
+            tvHead.setTextColor(color)
+            tvHead.text = when {
+                pending -> "🎧 Gemini đang nghe và dịch…"
+                else -> "● ${speakerName(speaker)}   ${flagOf(srcTag)} → ${flagOf(tgtTag)}"
+            }
+            val src = srcText()
+            tvSrc.text = src
+            tvSrc.visibility = if (src.isBlank()) View.GONE else View.VISIBLE
+            tvTr.setTextColor(color)
+            tvTr.text = error?.let { "⚠ $it" } ?: trText()
+            tvTr.visibility = if (pending && error == null) View.GONE else View.VISIBLE
+        }
+    }
+
     private lateinit var spSource: Spinner
     private lateinit var spTarget: Spinner
+    private lateinit var spProfile: Spinner
+    private lateinit var tgMode: MaterialButtonToggleGroup
+    private lateinit var tvModeHint: TextView
     private lateinit var tvStatus: TextView
     private lateinit var tvTrStatus: TextView
-    private lateinit var tvSource: TextView
-    private lateinit var tvTarget: TextView
-    private lateinit var svSource: ScrollView
-    private lateinit var svTarget: ScrollView
+    private lateinit var tvLive: TextView
+    private lateinit var pbLevel: ProgressBar
+    private lateinit var svConversation: ScrollView
+    private lateinit var llConversation: LinearLayout
     private lateinit var btnMic: Button
     private lateinit var swSpeak: MaterialSwitch
-    private lateinit var spProfile: Spinner
+
+    private val prefs by lazy { getSharedPreferences("cabin", MODE_PRIVATE) }
     private val profileStore by lazy { ProfileStore(prefs) }
     private lateinit var profiles: MutableList<Profile>
     private val activeProfile: Profile? get() = profiles.getOrNull(spProfile.selectedItemPosition)
 
-    private val prefs by lazy { getSharedPreferences("cabin", MODE_PRIVATE) }
     private lateinit var recognizer: ContinuousRecognizer
+    private lateinit var capture: AudioCapture
     private var translator: GeminiTranslator? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
 
     private var listening = false
-    private val segments = mutableListOf<Segment>()
+    private val audioMode get() = tgMode.checkedButtonId == R.id.btnModeAudio
+    private val cards = mutableListOf<Card>()
+    private var currentCard: Card? = null   // fast mode: the utterance being spoken
     private var nextToSpeak = 0
-    private val sourceLog = StringBuilder()
     private var pendingTail = ""
     private var committed = 0 // tokens of the current utterance already sent for translation
 
-    private val source get() = spSource.selectedItem as Lang
-    private val target get() = spTarget.selectedItem as Lang
+    private val source get() = LANGUAGES[spSource.selectedItemPosition.coerceAtLeast(0)]
+    private val target get() = LANGUAGES[spTarget.selectedItemPosition.coerceAtLeast(0)]
 
     private val askMic = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         if (ok) startListening() else tvStatus.text = "Cần quyền micro để nghe"
     }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private val speakerColors = intArrayOf(
+        0xFF1A73E8.toInt(), 0xFFD93025.toInt(), 0xFF188038.toInt(),
+        0xFF8E24AA.toInt(), 0xFFE37400.toInt(), 0xFF00838F.toInt(), 0xFF5D4037.toInt(),
+    )
+    private fun speakerColor(s: Int) = if (s <= 0) 0xFF1F2328.toInt() else speakerColors[(s - 1) % speakerColors.size]
+    private fun speakerName(s: Int) = if (s <= 0) "Người nói" else "Người $s"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         spSource = findViewById(R.id.spSource)
         spTarget = findViewById(R.id.spTarget)
+        spProfile = findViewById(R.id.spProfile)
+        tgMode = findViewById(R.id.tgMode)
+        tvModeHint = findViewById(R.id.tvModeHint)
         tvStatus = findViewById(R.id.tvStatus)
         tvTrStatus = findViewById(R.id.tvTrStatus)
-        tvSource = findViewById(R.id.tvSource)
-        tvTarget = findViewById(R.id.tvTarget)
-        svSource = findViewById(R.id.svSource)
-        svTarget = findViewById(R.id.svTarget)
+        tvLive = findViewById(R.id.tvLive)
+        pbLevel = findViewById(R.id.pbLevel)
+        svConversation = findViewById(R.id.svConversation)
+        llConversation = findViewById(R.id.llConversation)
         btnMic = findViewById(R.id.btnMic)
         swSpeak = findViewById(R.id.swSpeak)
-        spProfile = findViewById(R.id.spProfile)
+
+        for (sp in listOf(spSource, spTarget)) {
+            sp.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
+                LANGUAGES.map { "${flagOf(it.tag)}  ${it.name}" })
+        }
+        spSource.setSelection(prefs.getInt("src", 1))
+        spTarget.setSelection(prefs.getInt("tgt", 4))
+        val onLangChange = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                prefs.edit().putInt("src", spSource.selectedItemPosition)
+                    .putInt("tgt", spTarget.selectedItemPosition).apply()
+                applyTtsLanguage(target.tag)
+                updateModeHint()
+                if (listening && !audioMode) { closeCurrentCard(); recognizer.stop(); committed = 0; recognizer.start(source.tag) }
+            }
+            override fun onNothingSelected(p: AdapterView<*>?) {}
+        }
+        spSource.onItemSelectedListener = onLangChange
+        spTarget.onItemSelectedListener = onLangChange
+        findViewById<Button>(R.id.btnSwap).setOnClickListener {
+            val s = spSource.selectedItemPosition
+            spSource.setSelection(spTarget.selectedItemPosition)
+            spTarget.setSelection(s)
+        }
+
         profiles = profileStore.load()
         refreshProfileSpinner(profileStore.active)
         spProfile.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
@@ -90,30 +194,16 @@ class MainActivity : AppCompatActivity() {
             override fun onNothingSelected(p: AdapterView<*>?) {}
         }
         findViewById<Button>(R.id.btnProfile).setOnClickListener { activeProfile?.let { editProfile(it) } }
-        tvTarget.setOnLongClickListener { showCorrections(); true }
 
-        for (sp in listOf(spSource, spTarget)) {
-            sp.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, LANGUAGES)
+        tgMode.check(if (prefs.getString("mode", "fast") == "audio") R.id.btnModeAudio else R.id.btnModeFast)
+        tgMode.addOnButtonCheckedListener { _, _, checked ->
+            if (!checked) return@addOnButtonCheckedListener
+            if (listening) stopListening()
+            prefs.edit().putString("mode", if (audioMode) "audio" else "fast").apply()
+            updateModeHint()
         }
-        spSource.setSelection(prefs.getInt("src", 0))
-        spTarget.setSelection(prefs.getInt("tgt", 1))
-        val onLangChange = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
-                prefs.edit().putInt("src", spSource.selectedItemPosition)
-                    .putInt("tgt", spTarget.selectedItemPosition).apply()
-                applyTtsLanguage()
-                if (listening) { recognizer.stop(); committed = 0; recognizer.start(source.tag) }
-            }
-            override fun onNothingSelected(p: AdapterView<*>?) {}
-        }
-        spSource.onItemSelectedListener = onLangChange
-        spTarget.onItemSelectedListener = onLangChange
+        updateModeHint()
 
-        findViewById<Button>(R.id.btnSwap).setOnClickListener {
-            val s = spSource.selectedItemPosition
-            spSource.setSelection(spTarget.selectedItemPosition)
-            spTarget.setSelection(s)
-        }
         findViewById<Button>(R.id.btnSettings).setOnClickListener { showSettings() }
         findViewById<Button>(R.id.btnClear).setOnClickListener { clearAll() }
         btnMic.setOnClickListener { if (listening) stopListening() else requestStart() }
@@ -123,7 +213,7 @@ class MainActivity : AppCompatActivity() {
             prefs.edit().putBoolean("speak", on).apply()
             if (on) {
                 ensureTts()
-                tvStatus.text = "Nên dùng tai nghe để micro không thu lại tiếng đọc"
+                tvStatus.text = "🔊 Đọc to bản dịch — nên dùng tai nghe để micro không thu lại tiếng đọc"
             } else tts?.stop()
         }
         if (swSpeak.isChecked) ensureTts()
@@ -132,16 +222,28 @@ class MainActivity : AppCompatActivity() {
             stopListening()
             tvStatus.text = msg
         }
+        capture = AudioCapture(
+            onChunk = { wav, _ -> runOnUiThread { submitAudio(wav) } },
+            onLevel = { lvl -> pbLevel.post { pbLevel.progress = (lvl * 100).toInt() } },
+            onError = { msg -> runOnUiThread { stopListening(); tvStatus.text = msg } },
+        )
         rebuildTranslator()
         if (translator == null) showSettings()
+    }
+
+    private fun updateModeHint() {
+        tvModeHint.text = if (audioMode)
+            "Gemini nghe trực tiếp: chính xác hơn, tách màu từng người nói, dịch 2 chiều ${flagOf(source.tag)} ⇄ ${flagOf(target.tag)}. Chậm hơn 1–3 giây, tốn lượt free hơn."
+        else
+            "Điện thoại nghe, dịch liên tục ${flagOf(source.tag)} → ${flagOf(target.tag)}. Nhanh nhất, không tách người nói."
     }
 
     // ---------- listening ----------
 
     private fun requestStart() {
         if (translator == null) { showSettings(); return }
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            tvStatus.text = "Máy chưa có dịch vụ nhận giọng nói (cài Google app)"
+        if (!audioMode && !SpeechRecognizer.isRecognitionAvailable(this)) {
+            tvStatus.text = "Máy chưa có dịch vụ nhận giọng nói (cài Google app) — hãy dùng chế độ 🎧 Gemini nghe"
             return
         }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
@@ -153,20 +255,32 @@ class MainActivity : AppCompatActivity() {
         listening = true
         committed = 0
         btnMic.text = "⏹  Dừng"
+        btnMic.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.stop))
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        recognizer.start(source.tag)
+        if (audioMode) {
+            pbLevel.visibility = View.VISIBLE
+            tvStatus.text = "🎧 Đang nghe — mỗi khi người nói ngừng, Gemini sẽ dịch đoạn đó"
+            capture.start()
+        } else {
+            recognizer.start(source.tag)
+        }
     }
 
     private fun stopListening() {
         listening = false
         recognizer.stop()
+        capture.stop()          // sends the last unfinished utterance, if any
         if (pendingTail.isNotBlank()) onFinal(pendingTail)
+        closeCurrentCard()
+        pbLevel.visibility = View.GONE
+        tvLive.visibility = View.GONE
         btnMic.text = "🎤  Bắt đầu"
+        btnMic.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.primary))
         tvStatus.text = "Đã dừng"
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
-    // ---------- chunking: send stable pieces while the speaker is still talking ----------
+    // ---------- fast mode: phone recognizes, Gemini translates text ----------
 
     private fun tokens(text: String): List<String> =
         if (source.noSpaces) text.filterNot { it.isWhitespace() }.map { it.toString() }
@@ -184,7 +298,7 @@ class MainActivity : AppCompatActivity() {
             committed = end
         }
         pendingTail = if (toks.size > committed) join(toks.subList(committed, toks.size)) else ""
-        renderSource()
+        showLive()
     }
 
     private fun onFinal(text: String) {
@@ -192,65 +306,110 @@ class MainActivity : AppCompatActivity() {
         if (toks.size > committed) submit(join(toks.subList(committed, toks.size)))
         committed = 0
         pendingTail = ""
-        renderSource()
+        closeCurrentCard()
+        showLive()
+    }
+
+    private fun showLive() {
+        tvLive.text = "🎤 $pendingTail"
+        tvLive.visibility = if (listening && pendingTail.isNotBlank()) View.VISIBLE else View.GONE
+    }
+
+    private fun closeCurrentCard() {
+        currentCard?.let { it.closed = true; it.render() }
+        currentCard = null
+        speakReady()
+    }
+
+    private fun newCard(speaker: Int, srcTag: String, tgtTag: String, at: Int = cards.size): Card {
+        val c = Card(speaker, srcTag, tgtTag)
+        cards.add(at, c)
+        llConversation.addView(c.view, at)
+        c.render()
+        scrollDown()
+        return c
     }
 
     private fun submit(fragment: String) {
         val tr = translator ?: return
         if (fragment.isBlank()) return
-        val ctx = segments.takeLast(3).map { it.src to (if (it.done) it.text.toString() else null) }
-        val seg = Segment(fragment, source.tag, target.tag)
-        segments += seg
-        if (sourceLog.isNotEmpty()) sourceLog.append(if (source.noSpaces) "" else " ")
-        sourceLog.append(fragment)
-        renderTarget()
+        val ctx = cards.flatMap { it.segs }.takeLast(3).map { it.src to (if (it.done) it.text.toString() else null) }
+        val card = currentCard ?: newCard(0, source.tag, target.tag).also { currentCard = it }
+        val seg = Seg(fragment)
+        card.segs += seg
+        card.render()
 
-        // Watchdog: never leave a piece stuck on "…".
-        tvTarget.postDelayed({
-            if (!seg.done && seg.text.isEmpty()) {
-                seg.done = true; seg.error = "timeout"
-                tvTrStatus.text = "✗ Gemini không trả lời sau 25 giây (mạng chậm hoặc key bị giới hạn)"
-                renderTarget(); speakReady()
+        val finish = { err: String? ->
+            if (!seg.done) {
+                seg.done = true
+                seg.error = err
+                if (err != null) tvTrStatus.text = "✗ Lỗi dịch: $err"
+                card.render(); speakReady()
             }
+        }
+        // Watchdog: never leave a piece stuck on "…".
+        llConversation.postDelayed({
+            if (!seg.done && seg.text.isEmpty()) finish("Gemini không trả lời sau 25 giây")
         }, 25_000)
         tr.translate(fragment, ctx, source, target, activeProfile,
-            onDelta = { d -> runOnUiThread { if (seg.error == null) { seg.text.append(d); renderTarget() } } },
-            onDone = { runOnUiThread { if (!seg.done) { seg.done = true; renderTarget(); speakReady() } } },
+            onDelta = { d -> runOnUiThread { if (!seg.done) { seg.text.append(d); card.render(); scrollDown() } } },
+            onDone = { runOnUiThread { finish(null) } },
+            onError = { msg -> runOnUiThread { finish(msg) } },
+        )
+    }
+
+    // ---------- audio mode: Gemini listens, separates speakers, translates both ways ----------
+
+    private fun submitAudio(wav: ByteArray) {
+        val tr = translator ?: return
+        val history = cards.filter { it.complete && it.error == null }.takeLast(8).map {
+            "${speakerName(it.speaker)} (${it.srcTag.take(2)}): ${it.srcText()} → ${it.trText()}"
+        }
+        val card = newCard(0, source.tag, target.tag).apply { pending = true; render() }
+        tr.translateAudio(wav, history, source, target, activeProfile,
+            onResult = { items -> runOnUiThread { fill(card, items) } },
             onError = { msg -> runOnUiThread {
-                if (seg.done) return@runOnUiThread
-                seg.done = true; seg.error = msg; tvTrStatus.text = "✗ Lỗi dịch: $msg"; renderTarget(); speakReady()
+                card.pending = false; card.closed = true; card.error = msg; card.render()
+                tvTrStatus.text = "✗ Lỗi: $msg"
+                speakReady()
             } },
         )
     }
 
-    // ---------- rendering ----------
-
-    private fun renderSource() {
-        val sep = if (sourceLog.isEmpty() || pendingTail.isEmpty() || source.noSpaces) "" else " "
-        tvSource.text = sourceLog.takeLast(MAX_SOURCE_CHARS).toString() + sep + pendingTail
-        svSource.post { svSource.fullScroll(View.FOCUS_DOWN) }
-    }
-
-    private fun renderTarget() {
-        val sep = if (target.noSpaces) "" else " "
-        tvTarget.text = segments.joinToString(sep) { s ->
-            when {
-                s.error != null -> "[⚠]"
-                s.text.isEmpty() && !s.done -> "…"
-                else -> s.text.toString().trim()
-            }
+    private fun fill(card: Card, items: List<HeardItem>) {
+        var at = cards.indexOf(card)
+        if (at < 0) return  // cleared meanwhile
+        if (items.isEmpty()) {
+            cards.removeAt(at); llConversation.removeView(card.view); speakReady(); return
         }
-        svTarget.post { svTarget.fullScroll(View.FOCUS_DOWN) }
+        items.forEachIndexed { i, item ->
+            val c = if (i == 0) card else newCard(0, "", "", at + i)
+            val srcTag = tagOf(item.lang.ifBlank { source.tag })
+            c.speaker = item.speaker.coerceAtLeast(1)
+            c.srcTag = srcTag
+            c.tgtTag = if (srcTag.take(2) == target.tag.take(2)) source.tag else target.tag
+            c.segs.clear()
+            c.segs += Seg(item.source).apply { text.append(item.translation); done = true }
+            c.pending = false
+            c.closed = true
+            c.render()
+        }
+        scrollDown()
+        speakReady()
     }
+
+    // ---------- conversation ----------
+
+    private fun scrollDown() = svConversation.post { svConversation.fullScroll(View.FOCUS_DOWN) }
 
     private fun clearAll() {
-        segments.clear()
+        cards.clear()
+        currentCard = null
+        llConversation.removeAllViews()
         nextToSpeak = 0
-        sourceLog.clear()
         pendingTail = ""
         tts?.stop()
-        renderSource()
-        renderTarget()
+        showLive()
     }
 
     // ---------- text to speech (in order) ----------
@@ -259,19 +418,23 @@ class MainActivity : AppCompatActivity() {
         if (tts != null) return
         tts = TextToSpeech(this) { status ->
             ttsReady = status == TextToSpeech.SUCCESS
-            applyTtsLanguage()
+            applyTtsLanguage(target.tag)
         }
     }
 
-    private fun applyTtsLanguage() {
-        if (ttsReady) tts?.language = Locale.forLanguageTag(target.tag)
+    private fun applyTtsLanguage(tag: String) {
+        if (ttsReady) tts?.language = Locale.forLanguageTag(tag)
     }
 
     private fun speakReady() {
-        while (nextToSpeak < segments.size && segments[nextToSpeak].done) {
-            val s = segments[nextToSpeak++]
-            if (swSpeak.isChecked && ttsReady && s.error == null && s.text.isNotBlank()) {
-                tts?.speak(s.text.toString(), TextToSpeech.QUEUE_ADD, null, "seg$nextToSpeak")
+        while (nextToSpeak < cards.size && cards[nextToSpeak].complete) {
+            val c = cards[nextToSpeak++]
+            if (swSpeak.isChecked && ttsReady && c.error == null && c.segs.none { it.error != null }) {
+                val text = c.trText()
+                if (text.isNotBlank()) {
+                    applyTtsLanguage(c.tgtTag)
+                    tts?.speak(text, TextToSpeech.QUEUE_ADD, null, "card$nextToSpeak")
+                }
             }
         }
     }
@@ -369,7 +532,7 @@ class MainActivity : AppCompatActivity() {
             addView(name)
             addView(label("Bối cảnh")); addView(ctx)
             addView(label("Thuật ngữ")); addView(glo)
-            addView(label("Câu mẫu đã học: ${p.examples.size} (nhấn giữ phần dịch để thêm)"))
+            addView(label("Câu mẫu đã học: ${p.examples.size} (nhấn giữ một thẻ hội thoại để thêm)"))
         }
         val dlg = AlertDialog.Builder(this)
             .setTitle("Sửa bối cảnh")
@@ -425,45 +588,39 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButton("Đóng", null).show()
     }
 
-    /** Long-press on the translation: pick a recent piece, correct it, and teach the profile. */
-    private fun showCorrections() {
-        val recent = segments.filter { it.done && it.error == null && it.text.isNotBlank() }.takeLast(15).reversed()
-        if (recent.isEmpty()) { tvTrStatus.text = "Chưa có câu dịch nào để sửa"; return }
-        AlertDialog.Builder(this).setTitle("Chọn câu cần sửa")
-            .setItems(recent.map { "${it.src}\n→ ${it.text.toString().trim()}" }.toTypedArray()) { _, i ->
-                correct(recent[i])
-            }.show()
-    }
-
-    private fun correct(seg: Segment) {
+    /** Long-press on a bubble: correct it and teach the active context profile. */
+    private fun correct(card: Card) {
+        if (card.pending) return
         val p = activeProfile ?: return
-        val pad = (16 * resources.displayMetrics.density).toInt()
-        val src = multiline("Câu gốc (sửa nếu máy nghe sai)", seg.src, 2)
-        val tgt = multiline("Bản dịch đúng", seg.text.toString().trim(), 3)
+        val src = multiline("Câu gốc (sửa nếu nghe sai)", card.srcText(), 2)
+        val tgt = multiline("Bản dịch đúng", card.trText(), 3)
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(pad, pad / 2, pad, 0)
-            addView(label("Câu gốc")); addView(src)
-            addView(label("Bản dịch đúng")); addView(tgt)
+            setPadding(dp(16), dp(8), dp(16), 0)
+            addView(label("Câu gốc ${flagOf(card.srcTag)}")); addView(src)
+            addView(label("Bản dịch đúng ${flagOf(card.tgtTag)}")); addView(tgt)
             addView(label("Lưu vào bối cảnh: ${p.name}"))
         }
-        AlertDialog.Builder(this).setTitle("Sửa và dạy app")
+        AlertDialog.Builder(this).setTitle("✎ Sửa và dạy app")
             .setView(box)
             .setPositiveButton("Lưu") { _, _ ->
                 val s = src.text.toString().trim(); val t = tgt.text.toString().trim()
                 if (s.isEmpty() || t.isEmpty()) return@setPositiveButton
-                p.examples.removeAll { it.src.equals(s, ignoreCase = true) && it.srcTag == seg.srcTag && it.tgtTag == seg.tgtTag }
-                p.examples += Example(seg.srcTag, seg.tgtTag, s, t)
-                seg.text.setLength(0); seg.text.append(t)
-                renderTarget()
+                p.examples.removeAll { it.src.equals(s, ignoreCase = true) && it.srcTag == card.srcTag && it.tgtTag == card.tgtTag }
+                p.examples += Example(card.srcTag, card.tgtTag, s, t)
+                card.segs.clear()
+                card.segs += Seg(s).apply { text.append(t); done = true }
+                card.error = null
+                card.render()
                 saveProfiles()
-                tvTrStatus.text = "Đã lưu câu mẫu vào \"${p.name}\" (${p.examples.size} câu)"
+                tvTrStatus.text = "✓ Đã lưu câu mẫu vào \"${p.name}\" (${p.examples.size} câu)"
             }
             .setNegativeButton("Huỷ", null).show()
     }
 
     override fun onDestroy() {
         recognizer.destroy()
+        capture.stop()
         translator?.shutdown()
         tts?.shutdown()
         super.onDestroy()
@@ -472,6 +629,5 @@ class MainActivity : AppCompatActivity() {
     companion object {
         const val CHUNK_WORDS = 12
         const val CHUNK_CHARS = 24
-        const val MAX_SOURCE_CHARS = 4000
     }
 }

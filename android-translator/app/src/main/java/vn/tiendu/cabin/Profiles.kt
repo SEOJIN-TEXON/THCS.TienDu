@@ -87,6 +87,7 @@ class ProfileStore(private val prefs: SharedPreferences) {
                 Trao đổi công việc xuất nhập khẩu (XNK) giữa doanh nghiệp sản xuất ở Việt Nam và đối tác/công ty mẹ nước ngoài.
                 Chủ đề thường gặp: BOM (định mức vật tư), định mức tiêu hao, sản phẩm, máy móc thiết bị, khuôn, nguyên liệu – vật tư phục vụ sản xuất; loại hình gia công, sản xuất xuất khẩu (SXXK), doanh nghiệp chế xuất (DNCX); mở tờ khai hải quan, phân luồng, kiểm hóa, thông quan; chứng từ (hợp đồng, invoice, packing list, vận đơn, C/O); Incoterms; thuế, vi phạm, xử phạt, quản lý rủi ro, kiểm tra sau thông quan.
                 Dùng đúng thuật ngữ chuyên ngành hải quan – XNK. Giữ nguyên các mã và viết tắt quốc tế (HS, BOM, C/O, B/L, FOB, CIF, EXW, DAP, DDP…). Văn phong công việc, lịch sự (tiếng Hàn dùng thể 요/습니다).
+                Có thể nhiều người nói cùng lúc. Người nói hay chen tiếng Anh vào câu (Việt–Anh, Hàn–Anh), ví dụ "check invoice", "confirm BOM", "shipment", "lead time".
                 Nhận dạng giọng nói hay nghe nhầm: "thông qua" thường là "thông quan", "kiểm hoá"/"kiểm hóa" là kiểm tra thực tế hàng hóa của hải quan, "tờ khai" có thể bị nghe thành "tờ khải"/"tơ khai".
             """.trimIndent(),
             glossary = """
