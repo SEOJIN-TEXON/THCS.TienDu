@@ -8,22 +8,32 @@ import java.net.URL
 import java.util.concurrent.Executors
 
 /**
- * Streams translations of speech fragments from the Gemini API (free tier works).
+ * Streams translations of speech fragments from the Gemini API free tier.
  *
- * Fragments are translated in parallel (up to 3 in flight); the caller keeps them in
- * order. Each request carries the most recent fragments as context so consecutive
- * pieces read as one continuous speech.
+ * - On start it lists the models the key can use and picks the newest stable
+ *   Flash-Lite (or Flash) text model, so retired model names never break the app.
+ * - It rotates through several API keys: when one runs out of free quota (429) or is
+ *   rejected, it rests that key and moves on to the next.
+ * - Fragments are translated in parallel (up to 3 in flight); the caller keeps order.
  */
 class GeminiTranslator(
-    private val apiKey: String,
-    @Volatile var model: String,
+    keys: List<String>,
     private val preferLite: Boolean,
-    /** Called (on a worker thread) when the configured model is gone and another was picked. */
-    private val onModelChanged: (String) -> Unit,
+    /** Status messages for the user; called on a worker thread. */
+    private val onInfo: (String) -> Unit,
 ) {
-
+    private val keys = keys.distinct()
+    private val restUntil = LongArray(this.keys.size)
+    private var current = 0
     private val pool = Executors.newFixedThreadPool(3)
+
+    @Volatile var model: String = if (preferLite) ALIAS_LITE else ALIAS_FLASH
+        private set
     @Volatile private var sendThinkingConfig = true
+
+    init {
+        pool.execute { refreshModel() }
+    }
 
     fun translate(
         fragment: String,
@@ -35,64 +45,132 @@ class GeminiTranslator(
         onError: (String) -> Unit,
     ) {
         pool.execute {
-            var attempt = 0
-            while (true) {
+            var attempts = 0
+            var refreshed = false
+            while (attempts++ < keys.size * 2 + 4) {
+                val (i, key) = nextKey() ?: run { onError("Tất cả key đều hết lượt, thử lại sau ít phút"); return@execute }
                 try {
-                    stream(buildBody(fragment, context, source, target), onDelta)
+                    stream(key, buildBody(fragment, context, source, target), onDelta)
                     onDone()
                     return@execute
                 } catch (e: HttpError) {
-                    attempt++
                     when {
-                        // Older/newer models may reject the thinking setting: drop it once.
-                        e.code == 400 && sendThinkingConfig && e.body.contains("thinking", ignoreCase = true) -> {
+                        e.code == 400 && sendThinkingConfig && e.body.contains("thinking", ignoreCase = true) ->
                             sendThinkingConfig = false
+                        e.code == 404 && !refreshed -> { refreshed = true; refreshModel(key) }
+                        e.code == 429 -> {
+                            val perDay = e.body.contains("PerDay", ignoreCase = true)
+                            rest(i, if (perDay) 6 * HOUR else MINUTE)
+                            onInfo("Key #${i + 1} hết lượt ${if (perDay) "trong ngày" else "tạm thời"}${switchText(i)}")
                         }
-                        // Free-tier rate limit or overload: back off and retry.
-                        (e.code == 429 || e.code == 503) && attempt <= 3 -> Thread.sleep(1500L * attempt)
-                        // Model retired or renamed: ask Google which models exist and pick one.
-                        e.code == 404 && attempt <= 1 -> {
-                            val picked = pickModel()
-                                ?: run { onError("Không tìm thấy model Gemini nào dùng được (404)"); return@execute }
-                            model = picked
-                            onModelChanged(picked)
+                        e.code == 503 || e.code == 500 -> Thread.sleep(800)
+                        e.code == 400 || e.code == 401 || e.code == 403 -> {
+                            rest(i, 365 * 24 * HOUR)
+                            onInfo("Key #${i + 1} không hợp lệ (${e.code})${switchText(i)}")
                         }
-                        e.code == 429 -> { onError("Hết lượt miễn phí (429), chờ một lúc rồi nói tiếp"); return@execute }
-                        e.code == 400 || e.code == 403 -> { onError("API key hoặc model không hợp lệ (${e.code})"); return@execute }
                         else -> { onError("HTTP ${e.code}"); return@execute }
                     }
                 } catch (e: Exception) {
-                    if (++attempt <= 2) { Thread.sleep(500); continue }
-                    onError(e.message ?: e.javaClass.simpleName)
-                    return@execute
+                    if (attempts > 2) { onError(e.message ?: e.javaClass.simpleName); return@execute }
+                    Thread.sleep(500)
                 }
             }
+            onError("Không dịch được sau nhiều lần thử")
         }
     }
 
+    // ---------- keys ----------
+
+    private fun switchText(i: Int): String {
+        val now = System.currentTimeMillis()
+        val next = keys.indices.map { (i + 1 + it) % keys.size }.firstOrNull { restUntil[it] <= now }
+        return if (next == null || next == i) "" else ", chuyển sang key #${next + 1}"
+    }
+
+    @Synchronized private fun rest(i: Int, ms: Long) {
+        restUntil[i] = System.currentTimeMillis() + ms
+        if (current == i) current = (i + 1) % keys.size
+    }
+
+    /** The current key if usable, else the next usable one; waits briefly if all are resting. */
+    private fun nextKey(): Pair<Int, String>? {
+        repeat(2) {
+            synchronized(this) {
+                val now = System.currentTimeMillis()
+                for (k in keys.indices) {
+                    val i = (current + k) % keys.size
+                    if (restUntil[i] <= now) { current = i; return i to keys[i] }
+                }
+            }
+            val wait = restUntil.min() - System.currentTimeMillis()
+            if (wait > 20_000) return null
+            Thread.sleep(wait.coerceAtLeast(0))
+        }
+        return null
+    }
+
+    // ---------- model choice ----------
+
+    /** Picks the newest stable Flash-Lite / Flash text model this key can use. */
+    private fun refreshModel(key: String = keys.first()) {
+        val names = try { listModels(key) } catch (e: Exception) { return } ?: return
+        val text = names.filter { n ->
+            n.startsWith("gemini") && n.contains("flash") &&
+                listOf("image", "tts", "audio", "live", "embedding", "thinking", "exp", "latest")
+                    .none { n.contains(it) }
+        }
+        fun version(n: String) = Regex("[0-9]+([.][0-9]+)?").find(n)?.value?.toDoubleOrNull() ?: 0.0
+        fun best(c: List<String>) = c.sortedWith(
+            compareBy<String> { it.contains("preview") }.thenByDescending { version(it) }
+        ).firstOrNull()
+        val lite = text.filter { it.contains("lite") }
+        val full = text.filterNot { it.contains("lite") }
+        val picked = (if (preferLite) best(lite) ?: best(full) else best(full) ?: best(lite)) ?: return
+        if (picked != model) {
+            model = picked
+            sendThinkingConfig = true
+        }
+        onInfo("Sẵn sàng · $picked · ${keys.size} key")
+    }
+
+    private fun listModels(key: String): List<String>? {
+        val conn = (URL("$BASE/models?pageSize=200").openConnection() as HttpURLConnection).apply {
+            connectTimeout = 10_000; readTimeout = 15_000
+            setRequestProperty("x-goog-api-key", key)
+        }
+        try {
+            if (conn.responseCode != 200) return null
+            val arr = JSONObject(conn.inputStream.bufferedReader().readText()).optJSONArray("models") ?: return null
+            return (0 until arr.length()).map { arr.getJSONObject(it) }.filter { m ->
+                val methods = m.optJSONArray("supportedGenerationMethods")
+                methods != null && (0 until methods.length()).any { methods.getString(it) == "generateContent" }
+            }.map { it.getString("name").removePrefix("models/") }
+        } finally { conn.disconnect() }
+    }
+
+    // ---------- request ----------
+
     private class HttpError(val code: Int, val body: String) : IOException("HTTP $code")
 
-    private fun stream(body: String, onDelta: (String) -> Unit) {
-        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:streamGenerateContent?alt=sse")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+    private fun stream(key: String, body: String, onDelta: (String) -> Unit) {
+        val conn = (URL("$BASE/models/$model:streamGenerateContent?alt=sse")
+            .openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
             connectTimeout = 10_000
             readTimeout = 30_000
             setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("x-goog-api-key", apiKey)
+            setRequestProperty("x-goog-api-key", key)
         }
         try {
             conn.outputStream.use { it.write(body.toByteArray()) }
             val code = conn.responseCode
-            if (code != 200) {
-                throw HttpError(code, conn.errorStream?.bufferedReader()?.readText().orEmpty())
-            }
+            if (code != 200) throw HttpError(code, conn.errorStream?.bufferedReader()?.readText().orEmpty())
             conn.inputStream.bufferedReader().useLines { lines ->
                 for (line in lines) {
                     if (!line.startsWith("data:")) continue
-                    val json = JSONObject(line.removePrefix("data:").trim())
-                    val parts = json.optJSONArray("candidates")?.optJSONObject(0)
+                    val parts = JSONObject(line.removePrefix("data:").trim())
+                        .optJSONArray("candidates")?.optJSONObject(0)
                         ?.optJSONObject("content")?.optJSONArray("parts") ?: continue
                     for (i in 0 until parts.length()) {
                         val p = parts.getJSONObject(i)
@@ -125,7 +203,7 @@ class GeminiTranslator(
             append("<fragment>").append(fragment).append("</fragment>")
         }
         val generationConfig = JSONObject().put("temperature", 0.3)
-        // Turn thinking off for the lowest latency (Gemini 2.5 Flash / Flash-Lite).
+        // Thinking off = lowest latency. Models that reject this get it dropped automatically.
         if (sendThinkingConfig) generationConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
 
         return JSONObject()
@@ -143,41 +221,14 @@ class GeminiTranslator(
         Reply with the translation only: no quotes, notes, labels or explanations. If the fragment holds only filler sounds, reply with nothing.
     """.trimIndent()
 
-    /** Lists the models this key can use and picks the newest stable Flash(-Lite) text model. */
-    private fun pickModel(): String? {
-        val conn = (URL("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200")
-            .openConnection() as HttpURLConnection).apply {
-            connectTimeout = 10_000; readTimeout = 15_000
-            setRequestProperty("x-goog-api-key", apiKey)
-        }
-        val names = try {
-            if (conn.responseCode != 200) return null
-            val arr = JSONObject(conn.inputStream.bufferedReader().readText()).optJSONArray("models") ?: return null
-            (0 until arr.length()).map { arr.getJSONObject(it) }.filter { m ->
-                val methods = m.optJSONArray("supportedGenerationMethods")
-                methods != null && (0 until methods.length()).any { methods.getString(it) == "generateContent" }
-            }.map { it.getString("name").removePrefix("models/") }
-        } finally { conn.disconnect() }
-
-        val text = names.filter { n ->
-            n.contains("flash") && listOf("image", "tts", "audio", "live", "embedding", "thinking", "exp")
-                .none { n.contains(it) }
-        }
-        fun version(n: String) = Regex("[0-9]+([.][0-9]+)?").find(n)?.value?.toDoubleOrNull() ?: 0.0
-        fun best(c: List<String>) = c.sortedWith(
-            compareBy<String> { it.contains("preview") }.thenByDescending { version(it) }
-        ).firstOrNull()
-
-        val lite = text.filter { it.contains("lite") }
-        val full = text.filterNot { it.contains("lite") }
-        return if (preferLite) best(lite) ?: best(full) else best(full) ?: best(lite)
-    }
-
     fun shutdown() = pool.shutdownNow()
 
     companion object {
-        // Google's aliases for the current Flash models; if they ever 404, pickModel() takes over.
-        const val MODEL_FLASH_LITE = "gemini-flash-lite-latest"
-        const val MODEL_FLASH = "gemini-flash-latest"
+        private const val BASE = "https://generativelanguage.googleapis.com/v1beta"
+        private const val MINUTE = 60_000L
+        private const val HOUR = 60 * MINUTE
+        // Used only until the model list arrives.
+        const val ALIAS_LITE = "gemini-flash-lite-latest"
+        const val ALIAS_FLASH = "gemini-flash-latest"
     }
 }

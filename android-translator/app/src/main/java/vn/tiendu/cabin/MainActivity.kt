@@ -254,45 +254,55 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- settings ----------
 
+    private fun savedKeys(): List<String> =
+        (prefs.getString("gkeys", null) ?: prefs.getString("gkey", "")).orEmpty()
+            .split('\n', ',', ' ', ';').map { it.trim() }.filter { it.isNotEmpty() }
+
     private fun rebuildTranslator() {
         translator?.shutdown()
-        val key = prefs.getString("gkey", "").orEmpty().trim()
-        val choice = prefs.getString("gmodel", GeminiTranslator.MODEL_FLASH_LITE)!!
-        val lite = choice != GeminiTranslator.MODEL_FLASH
-        val model = prefs.getString(if (lite) "resolvedLite" else "resolvedFlash", null) ?: choice
-        translator = if (key.isEmpty()) null else GeminiTranslator(key, model, lite) { picked ->
-            prefs.edit().putString(if (lite) "resolvedLite" else "resolvedFlash", picked).apply()
-            runOnUiThread { tvStatus.text = "Đã chuyển sang model $picked" }
+        val keys = savedKeys()
+        val lite = prefs.getBoolean("lite", true)
+        translator = if (keys.isEmpty()) null else GeminiTranslator(keys, lite) { msg ->
+            runOnUiThread { tvStatus.text = msg }
         }
-        tvStatus.text = if (key.isEmpty()) "Nhập Gemini API key trong ⚙" else "Sẵn sàng · $model"
+        tvStatus.text = if (keys.isEmpty()) "Nhập Gemini API key trong ⚙"
+        else "Đang tìm model Gemini mới nhất · ${keys.size} key"
     }
 
     private fun showSettings() {
         val pad = (16 * resources.displayMetrics.density).toInt()
         val keyInput = EditText(this).apply {
-            hint = "Gemini API key (AIza…)"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setText(prefs.getString("gkey", ""))
+            hint = "Mỗi dòng một Gemini API key (AIza…)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            minLines = 3
+            maxLines = 8
+            textSize = 13f
+            setText(savedKeys().joinToString("\n"))
         }
-        val lite = RadioButton(this).apply { text = "Gemini Flash-Lite — nhanh nhất, nhiều lượt free"; id = View.generateViewId() }
-        val flash = RadioButton(this).apply { text = "Gemini Flash — dịch hay hơn, ít lượt free"; id = View.generateViewId() }
+        val lite = RadioButton(this).apply { text = "Flash-Lite mới nhất — nhanh, nhiều lượt free"; id = View.generateViewId() }
+        val flash = RadioButton(this).apply { text = "Flash mới nhất — dịch hay hơn, ít lượt free"; id = View.generateViewId() }
         val group = RadioGroup(this).apply { addView(lite); addView(flash) }
-        group.check(if (prefs.getString("gmodel", GeminiTranslator.MODEL_FLASH_LITE) == GeminiTranslator.MODEL_FLASH) flash.id else lite.id)
+        group.check(if (prefs.getBoolean("lite", true)) lite.id else flash.id)
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, 0)
+            addView(TextView(context).apply {
+                text = "API key (hết lượt key này sẽ tự chuyển sang key sau)"; alpha = 0.7f
+            })
             addView(keyInput)
-            addView(TextView(context).apply { text = "\nModel"; alpha = 0.7f })
+            addView(TextView(context).apply { text = "\nModel (tự chọn bản mới nhất)"; alpha = 0.7f })
             addView(group)
         }
         AlertDialog.Builder(this)
             .setTitle("Cài đặt")
             .setView(box)
             .setPositiveButton("Lưu") { _, _ ->
+                val keys = keyInput.text.toString().split('\n', ',', ' ', ';')
+                    .map { it.trim() }.filter { it.isNotEmpty() }.distinct()
                 prefs.edit()
-                    .putString("gkey", keyInput.text.toString().trim())
-                    .remove("resolvedLite").remove("resolvedFlash")
-                    .putString("gmodel", if (group.checkedRadioButtonId == flash.id) GeminiTranslator.MODEL_FLASH else GeminiTranslator.MODEL_FLASH_LITE)
+                    .putString("gkeys", keys.joinToString("\n"))
+                    .putBoolean("lite", group.checkedRadioButtonId == lite.id)
                     .apply()
                 rebuildTranslator()
             }
