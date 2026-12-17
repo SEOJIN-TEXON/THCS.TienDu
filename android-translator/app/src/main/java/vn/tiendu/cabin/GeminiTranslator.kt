@@ -374,6 +374,7 @@ class GeminiTranslator(
 
     private fun audioRules(a: Lang, b: Lang) = """
         You are a professional interpreter listening to a short audio clip cut from a live conversation between ${a.name} and ${b.name} speakers. Several people may talk, sometimes over each other.
+        The clip may be recorded in a noisy place (machines, traffic, other conversations far away) and may start or end in the middle of a word. Focus on the nearest, clearest voices talking to each other; ignore distant chatter and noise. If a word is unclear, choose the most likely one from the context and the glossary.
         For each speaker turn in the clip, in the order spoken:
         - speaker: a number for the voice. Use the numbers from <transcript> when it is clearly the same person (same voice, same language, continuing the same thought); give a new voice the next unused number. Split the clip into separate turns whenever the voice changes.
         - lang: the main language of the turn as a short code ("${a.tag.take(2)}", "${b.tag.take(2)}", "en", …).

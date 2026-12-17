@@ -4,16 +4,24 @@ import android.annotation.SuppressLint
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.sqrt
 
 /**
- * Records the microphone (16 kHz mono) and cuts it into utterances at pauses, using a
- * simple energy-based voice detector with an adaptive noise floor. Each utterance is
- * delivered as a WAV file, ready to send to Gemini.
+ * Records the microphone (16 kHz mono) and cuts it into utterances for Gemini.
+ *
+ * - Uses the phone's noise suppression and gain control when available.
+ * - Normal mode: a voice detector against a noise floor measured over the last 3 s
+ *   (a low percentile, so loud talk doesn't raise it) cuts at pauses.
+ * - Noisy mode ([noisy]): no detection at all; sends steady 3–6 s pieces cut at the
+ *   quietest moment, and lets Gemini pick the voices out of the noise.
+ * Each piece is volume-normalized and delivered as a WAV file.
  */
 class AudioCapture(
     private val onChunk: (wav: ByteArray, seconds: Double) -> Unit,
@@ -21,6 +29,7 @@ class AudioCapture(
     private val onLevel: (Float) -> Unit,
     private val onError: (String) -> Unit,
 ) {
+    @Volatile var noisy = false
     @Volatile private var running = false
     private var thread: Thread? = null
 
@@ -30,14 +39,19 @@ class AudioCapture(
         running = true
         thread = Thread {
             val minBuf = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            // VOICE_COMMUNICATION turns on the phone's call-grade noise reduction on most devices.
+            val src = if (noisy) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.VOICE_RECOGNITION
             val rec = try {
-                AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE,
-                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, max(minBuf, FRAME * 2 * 8))
+                AudioRecord(src, RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, max(minBuf, FRAME * 2 * 8))
             } catch (e: Exception) { onError("Không mở được micro: ${e.message}"); running = false; return@Thread }
             if (rec.state != AudioRecord.STATE_INITIALIZED) {
                 onError("Micro đang bị app khác dùng"); running = false; rec.release(); return@Thread
             }
-            try { loop(rec) } finally { rec.stop(); rec.release() }
+            val ns = if (NoiseSuppressor.isAvailable()) runCatching { NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true } }.getOrNull() else null
+            val agc = if (AutomaticGainControl.isAvailable()) runCatching { AutomaticGainControl.create(rec.audioSessionId)?.apply { enabled = true } }.getOrNull() else null
+            try { loop(rec) } finally {
+                rec.stop(); ns?.release(); agc?.release(); rec.release()
+            }
         }.apply { name = "audio-capture"; start() }
     }
 
@@ -50,19 +64,22 @@ class AudioCapture(
     private fun loop(rec: AudioRecord) {
         rec.startRecording()
         val frame = ShortArray(FRAME)
-        val preRoll = ArrayDeque<ShortArray>()      // audio just before speech starts
+        val preRoll = ArrayDeque<ShortArray>()
         val chunk = ByteArrayOutputStream()
-        var noise = 300.0
+        val history = ArrayDeque<Double>()   // recent frame levels, for the noise floor
+        var noise = 200.0
         var inSpeech = false
+        var loudRun = 0
         var speechFrames = 0
         var silentFrames = 0
         var chunkFrames = 0
+        var frameNo = 0
 
-        fun flush() {
-            if (speechFrames >= MIN_SPEECH_FRAMES) {
-                onChunk(wav(chunk.toByteArray()), chunkFrames * FRAME / RATE.toDouble())
+        fun flush(force: Boolean) {
+            if (force || speechFrames >= MIN_SPEECH_FRAMES) {
+                onChunk(wav(normalize(chunk.toByteArray())), chunkFrames * FRAME / RATE.toDouble())
             }
-            chunk.reset(); inSpeech = false; speechFrames = 0; silentFrames = 0; chunkFrames = 0
+            chunk.reset(); inSpeech = false; speechFrames = 0; silentFrames = 0; chunkFrames = 0; loudRun = 0
         }
 
         while (running) {
@@ -73,25 +90,54 @@ class AudioCapture(
             val rms = sqrt(sum / n)
             onLevel((rms / 4000.0).coerceIn(0.0, 1.0).toFloat())
 
-            val loud = rms > max(noise * 2.5, 250.0)
-            if (!loud) noise = noise * 0.97 + rms * 0.03 else noise = noise * 0.999 + rms * 0.001
+            history.addLast(rms); if (history.size > 150) history.removeFirst()
+            if (++frameNo % 10 == 0 && history.size >= 25) {
+                val sorted = history.sorted()
+                noise = max(sorted[sorted.size * 15 / 100], 30.0)
+            }
+            val startLevel = max(max(noise * 2.0, noise + 180), 200.0)
+            val keepLevel = max(noise * 1.4, noise + 70)
+
+            if (noisy) {
+                // Steady pieces; cut at a dip after 3 s, or at 6 s regardless.
+                write(chunk, frame.copyOf(n)); chunkFrames++
+                if (rms > keepLevel) speechFrames++
+                val dip = rms < noise * 1.3
+                if ((chunkFrames >= NOISY_MIN_FRAMES && dip) || chunkFrames >= NOISY_MAX_FRAMES) flush(true)
+                continue
+            }
 
             if (!inSpeech) {
                 preRoll.addLast(frame.copyOf(n)); if (preRoll.size > PRE_ROLL_FRAMES) preRoll.removeFirst()
-                if (loud) {
+                loudRun = if (rms > startLevel) loudRun + 1 else 0
+                if (loudRun >= 3) {   // 60 ms of clear voice, not a click
                     inSpeech = true
                     preRoll.forEach { write(chunk, it); chunkFrames++ }
                     preRoll.clear()
+                    speechFrames = loudRun
                 }
                 continue
             }
             write(chunk, frame.copyOf(n)); chunkFrames++
-            if (loud) { speechFrames++; silentFrames = 0 } else silentFrames++
+            if (rms > keepLevel) { speechFrames++; silentFrames = 0 } else silentFrames++
 
             val pauseNeeded = if (chunkFrames > SOFT_MAX_FRAMES) SHORT_PAUSE_FRAMES else PAUSE_FRAMES
-            if (silentFrames >= pauseNeeded || chunkFrames >= HARD_MAX_FRAMES) flush()
+            if (silentFrames >= pauseNeeded || chunkFrames >= HARD_MAX_FRAMES) flush(false)
         }
-        if (inSpeech) flush()
+        if (inSpeech || (noisy && chunkFrames > 25)) flush(noisy)
+    }
+
+    /** Raises quiet recordings so Gemini hears distant voices (gain capped at 8x). */
+    private fun normalize(pcm: ByteArray): ByteArray {
+        val buf = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        val s = ShortArray(buf.remaining()).also { buf.get(it) }
+        var peak = 1
+        for (v in s) peak = max(peak, abs(v.toInt()))
+        val gain = (26000.0 / peak).coerceIn(1.0, 8.0)
+        if (gain < 1.05) return pcm
+        val out = ByteBuffer.allocate(pcm.size).order(ByteOrder.LITTLE_ENDIAN)
+        for (v in s) out.putShort((v * gain).toInt().coerceIn(-32768, 32767).toShort())
+        return out.array()
     }
 
     private fun write(out: ByteArrayOutputStream, s: ShortArray) {
@@ -118,5 +164,7 @@ class AudioCapture(
         const val SOFT_MAX_FRAMES = 200       // 4 s
         const val HARD_MAX_FRAMES = 400       // 8 s: cut even without a pause
         const val MIN_SPEECH_FRAMES = 15      // ignore clicks and coughs under 300 ms
+        const val NOISY_MIN_FRAMES = 150      // noisy mode: pieces of 3–6 s
+        const val NOISY_MAX_FRAMES = 300
     }
 }

@@ -112,6 +112,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var llConversation: LinearLayout
     private lateinit var btnMic: Button
     private lateinit var swSpeak: MaterialSwitch
+    private lateinit var swNoisy: MaterialSwitch
 
     private val prefs by lazy { getSharedPreferences("cabin", MODE_PRIVATE) }
     private val profileStore by lazy { ProfileStore(prefs) }
@@ -164,6 +165,7 @@ class MainActivity : AppCompatActivity() {
         llConversation = findViewById(R.id.llConversation)
         btnMic = findViewById(R.id.btnMic)
         swSpeak = findViewById(R.id.swSpeak)
+        swNoisy = findViewById(R.id.swNoisy)
 
         for (sp in listOf(spSource, spTarget)) {
             sp.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
@@ -230,6 +232,15 @@ class MainActivity : AppCompatActivity() {
             onLevel = { lvl -> pbLevel.post { pbLevel.progress = (lvl * 100).toInt() } },
             onError = { msg -> runOnUiThread { stopListening(); tvStatus.text = msg } },
         )
+        swNoisy.isChecked = prefs.getBoolean("noisy", false)
+        capture.noisy = swNoisy.isChecked
+        swNoisy.setOnCheckedChangeListener { _, on ->
+            prefs.edit().putBoolean("noisy", on).apply()
+            capture.noisy = on
+            if (listening && audioMode) { capture.stop(); capture.start() }  // switch the mic's noise filter
+            if (on) tvStatus.text = "🏭 Chỗ ồn: gửi âm thanh mỗi 3–6 giây cho Gemini tự lọc — tốn lượt free hơn"
+        }
+
         rebuildTranslator()
         if (translator == null) showSettings()
         updater.check(manual = false)
@@ -238,6 +249,7 @@ class MainActivity : AppCompatActivity() {
     private val updater by lazy { Updater(this) { tvStatus.text = it } }
 
     private fun updateModeHint() {
+        swNoisy.visibility = if (audioMode) View.VISIBLE else View.GONE
         tvModeHint.text = if (audioMode)
             "Gemini nghe trực tiếp: chính xác hơn, tách màu từng người nói, dịch 2 chiều ${flagOf(source.tag)} ⇄ ${flagOf(target.tag)}. Chậm hơn 1–3 giây, tốn lượt free hơn."
         else

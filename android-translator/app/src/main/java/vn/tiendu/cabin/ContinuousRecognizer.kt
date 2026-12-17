@@ -14,8 +14,13 @@ import android.speech.SpeechRecognizer
 
 /**
  * Android's SpeechRecognizer stops after each utterance; this wrapper restarts it so
- * listening is continuous, and forwards partial + final results. On any real error it
- * throws the recognizer away and builds a fresh one, since many devices leave it stuck.
+ * listening is continuous, and forwards partial + final results.
+ *
+ * Bilingual listening is not supported the same way on every phone, so it works in
+ * levels and steps down until one works, remembering the level that worked:
+ *  0. on-device recognizer with automatic language switching (Android 14+)
+ *  1. Google recognizer with a second language and language detection (Android 13+)
+ *  2. Google recognizer in one language (works everywhere)
  * Must be used from the main thread.
  */
 class ContinuousRecognizer(
@@ -28,14 +33,19 @@ class ContinuousRecognizer(
 ) : RecognitionListener {
 
     private val handler = Handler(Looper.getMainLooper())
+    private val prefs = context.getSharedPreferences("cabin", Context.MODE_PRIVATE)
     private var recognizer: SpeechRecognizer? = null
     private var running = false
     private var langTag = "en-US"
     private var otherTag: String? = null
     private var errorsInARow = 0
-    /** Android 14+: try the on-device recognizer first, which can switch languages by itself. */
-    private var useOnDevice = Build.VERSION.SDK_INT >= 34
-    private var onDeviceActive = false
+
+    private var level = prefs.getInt("recLevel", if (Build.VERSION.SDK_INT >= 34) 0 else 1)
+    private var builtLevel = -1
+    /** Time with sound but no words this session; too much means this level doesn't work. */
+    private var soundMs = 0L
+    private var gotWords = false
+    private var lastRms = 0L
 
     /** Language the recognizer detected for the current utterance (Android 14+, when supported). */
     var onLanguage: ((String) -> Unit)? = null
@@ -46,6 +56,7 @@ class ContinuousRecognizer(
         otherTag = other
         running = true
         errorsInARow = 0
+        soundMs = 0; gotWords = false
         listen()
     }
 
@@ -65,15 +76,36 @@ class ContinuousRecognizer(
         recognizer = null
     }
 
-    /** Prefer Google's recognizer: other vendors' services often fail when restarted quickly. */
-    private fun create(): SpeechRecognizer {
-        if (useOnDevice && otherTag != null && Build.VERSION.SDK_INT >= 34 &&
-            SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) {
-            onDeviceActive = true
-            onStatus("Nghe song ngữ trên máy…")
-            return SpeechRecognizer.createOnDeviceSpeechRecognizer(context).also { it.setRecognitionListener(this) }
-        }
-        onDeviceActive = false
+    private fun effectiveLevel(): Int {
+        var l = if (otherTag == null) 2 else level
+        if (l == 0 && (Build.VERSION.SDK_INT < 34 || !SpeechRecognizer.isOnDeviceRecognitionAvailable(context))) l = 1
+        if (l == 1 && Build.VERSION.SDK_INT < 33) l = 2
+        return l
+    }
+
+    private fun levelText(l: Int) = when (l) {
+        0 -> "Đang nghe song ngữ (trên máy)…"
+        1 -> "Đang nghe song ngữ…"
+        else -> "Đang nghe…"
+    }
+
+    /** This level doesn't work on this phone: remember and drop to the next one. */
+    private fun stepDown(reason: String): Boolean {
+        val l = effectiveLevel()
+        if (l >= 2) return false
+        level = l + 1
+        prefs.edit().putInt("recLevel", level).apply()
+        release()
+        soundMs = 0; gotWords = false; errorsInARow = 0
+        onStatus("$reason — chuyển sang cách nghe khác (${level + 1}/3)…")
+        restart(300)
+        return true
+    }
+
+    private fun create(l: Int): SpeechRecognizer {
+        builtLevel = l
+        if (l == 0) return SpeechRecognizer.createOnDeviceSpeechRecognizer(context).also { it.setRecognitionListener(this) }
+        // Prefer Google's recognizer: other vendors' services often fail when restarted quickly.
         val services = context.packageManager
             .queryIntentServices(Intent(RecognitionService.SERVICE_INTERFACE), 0)
         val google = services.firstOrNull { it.serviceInfo.packageName == "com.google.android.googlequicksearchbox" }
@@ -89,7 +121,9 @@ class ContinuousRecognizer(
 
     private fun listen() {
         if (!running) return
-        val r = recognizer ?: create().also { recognizer = it }
+        val l = effectiveLevel()
+        if (recognizer != null && builtLevel != l) release()
+        val r = recognizer ?: create(l).also { recognizer = it }
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, langTag)
@@ -98,26 +132,32 @@ class ContinuousRecognizer(
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
             val other = otherTag
-            if (other != null) {
-                if (Build.VERSION.SDK_INT >= 33) {
-                    putExtra("android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES", arrayOf(other))
-                }
+            if (other != null && l <= 1) {
+                putExtra("android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES", arrayOf(other))
                 if (Build.VERSION.SDK_INT >= 34) {
                     val both = arrayListOf(langTag, other)
                     putExtra("android.speech.extra.ENABLE_LANGUAGE_DETECTION", true)
                     putStringArrayListExtra("android.speech.extra.LANGUAGE_DETECTION_ALLOWED_LANGUAGES", both)
-                    putExtra("android.speech.extra.ENABLE_LANGUAGE_SWITCH", "quick_response")
-                    putStringArrayListExtra("android.speech.extra.LANGUAGE_SWITCH_ALLOWED_LANGUAGES", both)
+                    if (l == 0) {
+                        putExtra("android.speech.extra.ENABLE_LANGUAGE_SWITCH", "quick_response")
+                        putStringArrayListExtra("android.speech.extra.LANGUAGE_SWITCH_ALLOWED_LANGUAGES", both)
+                    }
                 }
             }
         }
         try {
             r.startListening(intent)
         } catch (e: Exception) {
+            if (stepDown("Không khởi động được")) return
             release()
             retryAfterError("Lỗi khởi động nhận giọng nói: ${e.message}")
+            return
         }
+        // A recognizer that never gets ready is silently broken on this phone.
+        handler.postDelayed(readyTimeout, 5000)
     }
+
+    private val readyTimeout = Runnable { if (running) stepDown("Bộ nhận giọng không phản hồi") }
 
     private fun restart(delayMs: Long = 0) {
         if (!running) return
@@ -137,9 +177,24 @@ class ContinuousRecognizer(
         restart(300L * errorsInARow)
     }
 
-    override fun onReadyForSpeech(params: Bundle?) = onStatus("Đang nghe…")
+    override fun onReadyForSpeech(params: Bundle?) {
+        handler.removeCallbacks(readyTimeout)
+        onStatus(levelText(builtLevel))
+    }
+
     override fun onBeginningOfSpeech() {}
-    override fun onRmsChanged(rmsdB: Float) {}
+
+    override fun onRmsChanged(rmsdB: Float) {
+        val now = System.currentTimeMillis()
+        val dt = if (lastRms == 0L) 0 else (now - lastRms).coerceAtMost(200)
+        lastRms = now
+        if (rmsdB > 6f && !gotWords) {
+            soundMs += dt
+            // Several seconds of speech-level sound and not one word: this level is not working.
+            if (soundMs > 6000 && effectiveLevel() < 2) stepDown("Nghe song ngữ không ra chữ trên máy này")
+        }
+    }
+
     override fun onBufferReceived(buffer: ByteArray?) {}
     override fun onEndOfSpeech() {}
     override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -148,32 +203,24 @@ class ContinuousRecognizer(
         results.getString("detected_language")?.let { onLanguage?.invoke(it) }
     }
 
-    /** The on-device recognizer failed: fall back to the normal one for the rest of the session. */
-    private fun dropOnDevice(): Boolean {
-        if (!onDeviceActive) return false
-        useOnDevice = false
-        release()
-        onStatus("Máy không hỗ trợ nghe song ngữ trên máy, chuyển sang nhận dạng thường…")
-        restart(300)
-        return true
-    }
-
     override fun onPartialResults(partialResults: Bundle?) {
         val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             ?.firstOrNull().orEmpty()
-        if (text.isNotBlank()) { errorsInARow = 0; onPartial(text) }
+        if (text.isNotBlank()) { errorsInARow = 0; gotWords = true; onPartial(text) }
     }
 
     override fun onResults(results: Bundle?) {
         errorsInARow = 0
         val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             ?.firstOrNull().orEmpty()
+        if (text.isNotBlank()) gotWords = true
         onFinal(text)
         restart()
     }
 
     override fun onError(error: Int) {
         if (!running) return
+        handler.removeCallbacks(readyTimeout)
         onFinal("")
         when (error) {
             // Silence: not an error for continuous listening.
@@ -182,12 +229,12 @@ class ContinuousRecognizer(
                 running = false; onGiveUp("Chưa cấp quyền micro cho app")
             }
             12, 13 -> { // ERROR_LANGUAGE_NOT_SUPPORTED, ERROR_LANGUAGE_UNAVAILABLE
-                if (dropOnDevice()) return
+                if (stepDown("Máy chưa hỗ trợ ngôn ngữ này ở cách nghe hiện tại")) return
                 running = false; release()
-                onGiveUp("Máy chưa hỗ trợ nhận giọng nói ngôn ngữ $langTag. Vào Cài đặt → Google → Giọng nói để tải ngôn ngữ, hoặc cập nhật ứng dụng Google")
+                onGiveUp("Máy chưa hỗ trợ nhận giọng nói ngôn ngữ $langTag. Vào Cài đặt → Google → Giọng nói để tải ngôn ngữ, hoặc cập nhật ứng dụng Google — hoặc dùng chế độ 🎧 Gemini nghe")
             }
             else -> {
-                if (errorsInARow >= 1 && dropOnDevice()) return
+                if (errorsInARow >= 1 && stepDown(errorText(error))) return
                 release() // stuck recognizers are common; start from a clean one
                 retryAfterError(errorText(error))
             }
