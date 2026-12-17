@@ -62,13 +62,18 @@ class GeminiTranslator(
         }
     }
 
+    /**
+     * Sends one recorded utterance. Gemini streams one line per speaker turn, so
+     * [onUpdate] is called repeatedly with the turns heard so far (the last one may still
+     * be growing), then once with final = true.
+     */
     fun translateAudio(
         wav: ByteArray,
         history: List<String>,
         source: Lang,
         target: Lang,
         profile: Profile?,
-        onResult: (List<HeardItem>) -> Unit,
+        onUpdate: (items: List<HeardItem>, final: Boolean) -> Unit,
         onError: (String) -> Unit,
     ) = pool.execute {
         val b64 = Base64.encodeToString(wav, Base64.NO_WRAP)
@@ -91,18 +96,24 @@ class GeminiTranslator(
                 systemPrompt(audioRules(source, target), profile, target),
                 listOf(textPart(prompt), JSONObject().put("inline_data",
                     JSONObject().put("mime_type", "audio/wav").put("data", b64))),
-                json = true,
+                json = false,
             )
-            val text = generate(key, body)
-            val arr = try { JSONArray(text.trim()) } catch (e: Exception) {
-                JSONObject(text.trim()).optJSONArray("items") ?: JSONArray()
+            val sb = StringBuilder()
+            stream(key, body) { delta ->
+                sb.append(delta)
+                onUpdate(parseTurns(sb.toString()), false)
             }
-            onResult((0 until arr.length()).map { arr.getJSONObject(it) }.map {
-                HeardItem(it.optInt("speaker", 1), it.optString("lang"),
-                    it.optString("source").trim(), it.optString("translation").trim())
-            }.filter { it.source.isNotEmpty() || it.translation.isNotEmpty() })
+            onUpdate(parseTurns(sb.toString()), true)
         }
     }
+
+    /** Parses "speaker|lang|said|translation" lines; a growing last line counts once it has 3 bars. */
+    private fun parseTurns(text: String): List<HeardItem> = text.lines().mapNotNull { line ->
+        val p = line.trim().trim('`').split('|', limit = 4)
+        if (p.size < 4) return@mapNotNull null
+        val speaker = p[0].filter { it.isDigit() }.toIntOrNull() ?: 1
+        HeardItem(speaker, p[1].trim(), p[2].trim(), p[3].trim())
+    }.filter { it.source.isNotEmpty() || it.translation.isNotEmpty() }
 
     fun shutdown() = pool.shutdownNow()
 
@@ -339,8 +350,8 @@ class GeminiTranslator(
         if (context.isNotEmpty()) {
             append("<context>\n")
             for ((src, tr) in context) {
-                append("${source.name}: ").append(src).append('\n')
-                if (tr != null) append("${target.name}: ").append(tr).append('\n')
+                append("Said: ").append(src).append('\n')
+                if (tr != null) append("Translated: ").append(tr).append('\n')
             }
             append("</context>\n\n")
         }
@@ -355,9 +366,9 @@ class GeminiTranslator(
     private fun textRules(source: Lang, target: Lang) = """
         You are a professional simultaneous (cabin) interpreter, translating a live conversation from ${source.name} into ${target.name}.
         The speech reaches you as short fragments from automatic speech recognition, so a fragment may be an unfinished sentence, lack punctuation, or contain misrecognized words. Several people may be talking. The <context> block shows the fragments just before it.
-        Translate only the text inside <fragment>, so that it continues smoothly from the previous translation. Say it the way a skilled interpreter would say it aloud: natural, spoken, idiomatic ${target.name} that keeps the speaker's meaning and tone, not a word-for-word rendering. Use forms of address that fit the context. Silently fix obvious recognition errors.
+        Translate only the text inside <fragment>, so that it continues smoothly from the previous translation. The conversation goes both ways: if the fragment is actually in ${target.name}, translate it into ${source.name} instead. Say it the way a skilled interpreter would say it aloud: natural, spoken, idiomatic ${target.name} that keeps the speaker's meaning and tone, not a word-for-word rendering. Use forms of address that fit the context. Silently fix obvious recognition errors.
         SHARED_RULES
-        Write the whole reply in ${target.name} only (keeping the professional terms above). Never answer in another language, not even for greetings.
+        Write the whole reply in the language you translate into (keeping the professional terms above). Never answer in a third language, not even for greetings.
         Reply with the translation only: no quotes, notes, labels or explanations. If the fragment holds only filler sounds or repeats text already translated, reply with nothing.
     """.trimIndent().replace("SHARED_RULES", sharedRules)
 
@@ -369,7 +380,10 @@ class GeminiTranslator(
         - source: exactly what was said, in the language(s) spoken, including mixed-in English words. Fix obvious mishearings using the context.
         - translation: if the turn is mainly ${b.name}, translate it into ${a.name}; otherwise translate it into ${b.name}. Natural, spoken, idiomatic, like a skilled interpreter, not word-for-word.
         SHARED_RULES
-        Return a JSON array of turns. Leave out background noise, music, coughs and filler sounds. If nothing intelligible was said, return [].
+        Output exactly one line per turn, as soon as you know it, in this form and nothing else (no header, no markdown, no extra text):
+        speaker|lang|source|translation
+        for example: 2|ko|이거 BOM 확인했어요?|Cái này đã kiểm tra BOM chưa?
+        Never use the character | inside a field. Leave out background noise, music, coughs and filler sounds. If nothing intelligible was said, output nothing.
     """.trimIndent().replace("SHARED_RULES", sharedRules)
 
     companion object {

@@ -113,10 +113,10 @@ class AudioCapture(
         const val RATE = 16_000
         const val FRAME = 320                 // 20 ms
         const val PRE_ROLL_FRAMES = 15        // 300 ms kept before speech starts
-        const val PAUSE_FRAMES = 35           // 700 ms of silence ends an utterance
-        const val SHORT_PAUSE_FRAMES = 12     // after 6 s, a 240 ms pause is enough
-        const val SOFT_MAX_FRAMES = 300       // 6 s
-        const val HARD_MAX_FRAMES = 600       // 12 s: cut even without a pause
+        const val PAUSE_FRAMES = 25           // 500 ms of silence ends an utterance
+        const val SHORT_PAUSE_FRAMES = 10     // after 4 s, a 200 ms pause is enough
+        const val SOFT_MAX_FRAMES = 200       // 4 s
+        const val HARD_MAX_FRAMES = 400       // 8 s: cut even without a pause
         const val MIN_SPEECH_FRAMES = 15      // ignore clicks and coughs under 300 ms
     }
 }

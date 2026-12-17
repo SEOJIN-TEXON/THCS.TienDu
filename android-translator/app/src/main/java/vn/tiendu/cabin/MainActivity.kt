@@ -46,6 +46,7 @@ class MainActivity : AppCompatActivity() {
         var closed = false
         var pending = false          // audio sent, waiting for Gemini
         var error: String? = null
+        var showName = true          // fast mode shows only the languages
         val view = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(10), dp(14), dp(12))
@@ -86,7 +87,8 @@ class MainActivity : AppCompatActivity() {
             tvHead.setTextColor(color)
             tvHead.text = when {
                 pending -> "🎧 Gemini đang nghe và dịch…"
-                else -> "● ${speakerName(speaker)}   ${flagOf(srcTag)} → ${flagOf(tgtTag)}"
+                showName -> "● ${speakerName(speaker)}   ${flagOf(srcTag)} → ${flagOf(tgtTag)}"
+                else -> "● ${flagOf(srcTag)} → ${flagOf(tgtTag)}"
             }
             val src = srcText()
             tvSrc.text = src
@@ -175,7 +177,7 @@ class MainActivity : AppCompatActivity() {
                     .putInt("tgt", spTarget.selectedItemPosition).apply()
                 applyTtsLanguage(target.tag)
                 updateModeHint()
-                if (listening && !audioMode) { closeCurrentCard(); recognizer.stop(); committed = 0; recognizer.start(source.tag) }
+                if (listening && !audioMode) { closeCurrentCard(); recognizer.stop(); committed = 0; recognizer.start(source.tag, target.tag) }
             }
             override fun onNothingSelected(p: AdapterView<*>?) {}
         }
@@ -222,6 +224,7 @@ class MainActivity : AppCompatActivity() {
             stopListening()
             tvStatus.text = msg
         }
+        recognizer.onLanguage = { tag -> langHint = tag }
         capture = AudioCapture(
             onChunk = { wav, _ -> runOnUiThread { submitAudio(wav) } },
             onLevel = { lvl -> pbLevel.post { pbLevel.progress = (lvl * 100).toInt() } },
@@ -238,7 +241,7 @@ class MainActivity : AppCompatActivity() {
         tvModeHint.text = if (audioMode)
             "Gemini nghe trực tiếp: chính xác hơn, tách màu từng người nói, dịch 2 chiều ${flagOf(source.tag)} ⇄ ${flagOf(target.tag)}. Chậm hơn 1–3 giây, tốn lượt free hơn."
         else
-            "Điện thoại nghe, dịch liên tục ${flagOf(source.tag)} → ${flagOf(target.tag)}. Nhanh nhất, không tách người nói."
+            "Điện thoại nghe song ngữ, tự nhận ${flagOf(source.tag)} hay ${flagOf(target.tag)} và dịch 2 chiều. Nhanh nhất (tốt nhất trên Android 14+), không tách người nói."
     }
 
     // ---------- listening ----------
@@ -265,7 +268,7 @@ class MainActivity : AppCompatActivity() {
             tvStatus.text = "🎧 Đang nghe — mỗi khi người nói ngừng, Gemini sẽ dịch đoạn đó"
             capture.start()
         } else {
-            recognizer.start(source.tag)
+            recognizer.start(source.tag, target.tag)
         }
     }
 
@@ -285,30 +288,38 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- fast mode: phone recognizes, Gemini translates text ----------
 
-    private fun tokens(text: String): List<String> =
-        if (source.noSpaces) text.filterNot { it.isWhitespace() }.map { it.toString() }
+    private var langHint: String? = null   // language the recognizer reported, if any
+
+    /** Which side of the pair the current speech is in: decides the translation direction. */
+    private fun sideOf(text: String) = pickSide(text, source, target, langHint)
+
+    private fun tokens(text: String, lang: Lang): List<String> =
+        if (lang.noSpaces) text.filterNot { it.isWhitespace() }.map { it.toString() }
         else text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
 
-    private fun join(toks: List<String>) = toks.joinToString(if (source.noSpaces) "" else " ")
+    private fun join(toks: List<String>, lang: Lang) = toks.joinToString(if (lang.noSpaces) "" else " ")
 
     private fun onPartial(text: String) {
-        val toks = tokens(text)
-        val chunk = if (source.noSpaces) CHUNK_CHARS else CHUNK_WORDS
-        val tail = if (source.noSpaces) 4 else 2 // last tokens of a partial result still change often
+        val side = sideOf(text)
+        val toks = tokens(text, side)
+        val chunk = if (side.noSpaces) CHUNK_CHARS else CHUNK_WORDS
+        val tail = if (side.noSpaces) 4 else 2 // last tokens of a partial result still change often
         if (toks.size - committed >= chunk + tail) {
             val end = toks.size - tail
-            submit(join(toks.subList(committed, end)))
+            submit(join(toks.subList(committed, end), side), side)
             committed = end
         }
-        pendingTail = if (toks.size > committed) join(toks.subList(committed, toks.size)) else ""
+        pendingTail = if (toks.size > committed) join(toks.subList(committed, toks.size), side) else ""
         showLive()
     }
 
     private fun onFinal(text: String) {
-        val toks = tokens(text)
-        if (toks.size > committed) submit(join(toks.subList(committed, toks.size)))
+        val side = sideOf(text)
+        val toks = tokens(text, side)
+        if (toks.size > committed) submit(join(toks.subList(committed, toks.size), side), side)
         committed = 0
         pendingTail = ""
+        langHint = null
         closeCurrentCard()
         showLive()
     }
@@ -333,11 +344,15 @@ class MainActivity : AppCompatActivity() {
         return c
     }
 
-    private fun submit(fragment: String) {
+    private fun submit(fragment: String, from: Lang) {
         val tr = translator ?: return
         if (fragment.isBlank()) return
+        val to = if (from.tag == source.tag) target else source
         val ctx = cards.flatMap { it.segs }.takeLast(3).map { it.src to (if (it.done) it.text.toString() else null) }
-        val card = currentCard ?: newCard(0, source.tag, target.tag).also { currentCard = it }
+        // The other side started talking: close the bubble and open one for them.
+        if (currentCard?.srcTag?.let { it != from.tag } == true) closeCurrentCard()
+        val card = currentCard ?: newCard(if (from.tag == source.tag) 1 else 2, from.tag, to.tag)
+            .also { it.showName = false; it.render(); currentCard = it }
         val seg = Seg(fragment)
         card.segs += seg
         card.render()
@@ -354,7 +369,7 @@ class MainActivity : AppCompatActivity() {
         llConversation.postDelayed({
             if (!seg.done && seg.text.isEmpty()) finish("Gemini không trả lời sau 25 giây")
         }, 25_000)
-        tr.translate(fragment, ctx, source, target, activeProfile,
+        tr.translate(fragment, ctx, from, to, activeProfile,
             onDelta = { d -> runOnUiThread { if (!seg.done) { seg.text.append(d); card.render(); scrollDown() } } },
             onDone = { runOnUiThread { finish(null) } },
             onError = { msg -> runOnUiThread { finish(msg) } },
@@ -368,10 +383,12 @@ class MainActivity : AppCompatActivity() {
         val history = cards.filter { it.complete && it.error == null }.takeLast(8).map {
             "${speakerName(it.speaker)} (${it.srcTag.take(2)}): ${it.srcText()} → ${it.trText()}"
         }
-        val card = newCard(0, source.tag, target.tag).apply { pending = true; render() }
+        val group = mutableListOf(newCard(0, source.tag, target.tag).apply { pending = true; render() })
         tr.translateAudio(wav, history, source, target, activeProfile,
-            onResult = { items -> runOnUiThread { fill(card, items) } },
+            onUpdate = { items, final -> runOnUiThread { fill(group, items, final) } },
             onError = { msg -> runOnUiThread {
+                val card = group.firstOrNull() ?: return@runOnUiThread
+                group.drop(1).forEach { removeCard(it) }
                 card.pending = false; card.closed = true; card.error = msg; card.render()
                 tvTrStatus.text = "✗ Lỗi: $msg"
                 speakReady()
@@ -379,26 +396,40 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun fill(card: Card, items: List<HeardItem>) {
-        var at = cards.indexOf(card)
-        if (at < 0) return  // cleared meanwhile
+    private fun removeCard(c: Card) {
+        cards.remove(c); llConversation.removeView(c.view)
+    }
+
+    /**
+     * Shows the turns Gemini has heard so far in this utterance's bubbles (one per turn),
+     * growing as the reply streams in; [final] marks them complete for read-aloud.
+     */
+    private fun fill(group: MutableList<Card>, items: List<HeardItem>, final: Boolean) {
+        if (group.isEmpty() || cards.indexOf(group[0]) < 0) return  // cleared meanwhile
         if (items.isEmpty()) {
-            cards.removeAt(at); llConversation.removeView(card.view); speakReady(); return
+            if (final) { group.forEach { removeCard(it) }; group.clear(); speakReady() }
+            return
+        }
+        while (group.size < items.size) {
+            group += newCard(0, "", "", cards.indexOf(group.last()) + 1)
         }
         items.forEachIndexed { i, item ->
-            val c = if (i == 0) card else newCard(0, "", "", at + i)
+            val c = group[i]
             val srcTag = tagOf(item.lang.ifBlank { source.tag })
             c.speaker = item.speaker.coerceAtLeast(1)
             c.srcTag = srcTag
             c.tgtTag = if (srcTag.take(2) == target.tag.take(2)) source.tag else target.tag
             c.segs.clear()
-            c.segs += Seg(item.source).apply { text.append(item.translation); done = true }
+            c.segs += Seg(item.source).apply { text.append(item.translation); done = final }
             c.pending = false
-            c.closed = true
+            c.closed = final
             c.render()
         }
+        if (final) {
+            while (group.size > items.size) removeCard(group.removeAt(group.size - 1))
+            speakReady()
+        }
         scrollDown()
-        speakReady()
     }
 
     // ---------- conversation ----------
@@ -631,7 +662,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
-        const val CHUNK_WORDS = 12
+        const val CHUNK_WORDS = 10
         const val CHUNK_CHARS = 24
     }
 }
