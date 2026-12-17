@@ -108,12 +108,17 @@ class GeminiTranslator(
         }
     }
 
-    /** Parses "speaker|lang|said|translation" lines; a growing last line counts once it has 3 bars. */
+    /**
+     * Parses "speaker|lang|sure|said|translation" lines (a growing last line counts once it
+     * has all bars). Turns Gemini itself rates as guessed (sure 1–2) are dropped.
+     */
     private fun parseTurns(text: String): List<HeardItem> = text.lines().mapNotNull { line ->
-        val p = line.trim().trim('`').split('|', limit = 4)
-        if (p.size < 4) return@mapNotNull null
+        val p = line.trim().trim('`').split('|', limit = 5)
+        if (p.size < 5) return@mapNotNull null
         val speaker = p[0].filter { it.isDigit() }.toIntOrNull() ?: 1
-        HeardItem(speaker, p[1].trim(), p[2].trim(), p[3].trim())
+        val sure = p[2].filter { it.isDigit() }.toIntOrNull() ?: 3
+        if (sure <= 2) return@mapNotNull null
+        HeardItem(speaker, p[1].trim(), p[3].trim(), p[4].trim())
     }.filter { it.source.isNotEmpty() || it.translation.isNotEmpty() }
 
     fun shutdown() = pool.shutdownNow()
@@ -383,9 +388,10 @@ class GeminiTranslator(
         - source: exactly what was said, in the language(s) spoken, including mixed-in English words. Fix obvious mishearings using the context.
         - translation: if the turn is mainly ${b.name}, translate it into ${a.name}; otherwise translate it into ${b.name}. Natural, spoken, idiomatic, like a skilled interpreter, not word-for-word.
         SHARED_RULES
+        - sure: 1 to 5, how sure you are that these exact words were really spoken in this clip (5 = heard clearly, 3 = mostly clear, 1 = guessing). Be honest: soft or noisy speech that you still understand is 3 or 4; anything you are reconstructing is 1 or 2.
         Output exactly one line per turn, as soon as you know it, in this form and nothing else (no header, no markdown, no extra text):
-        speaker|lang|source|translation
-        for example: 2|ko|이거 BOM 확인했어요?|Cái này đã kiểm tra BOM chưa?
+        speaker|lang|sure|source|translation
+        for example: 2|ko|5|이거 BOM 확인했어요?|Cái này đã kiểm tra BOM chưa?
         Never use the character | inside a field. Leave out background noise, music, coughs and filler sounds. If nothing intelligible was said, output nothing.
     """.trimIndent().replace("SHARED_RULES", sharedRules)
 

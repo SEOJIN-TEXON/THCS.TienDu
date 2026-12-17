@@ -104,19 +104,50 @@ class ContinuousRecognizer(
         return true
     }
 
+    /**
+     * Recognition services to try, best first: Google app, Google Speech Services, then the
+     * phone's default (e.g. Samsung). The one that works is remembered.
+     */
+    private val services: List<ComponentName?> by lazy {
+        val found = context.packageManager
+            .queryIntentServices(Intent(RecognitionService.SERVICE_INTERFACE), 0)
+            .map { ComponentName(it.serviceInfo.packageName, it.serviceInfo.name) }
+        val order = listOf("com.google.android.googlequicksearchbox", "com.google.android.tts")
+        val google = order.mapNotNull { pkg -> found.firstOrNull { it.packageName == pkg } }
+        val others = found.filter { it !in google }
+        google + listOf<ComponentName?>(null) + others   // null = system default
+    }
+    private var svc = prefs.getInt("recSvc", 0)
+    private var svcName = ""
+    private var lastError = 0
+    private var maxDb = 0f
+
+    /** This service doesn't work here: try the next one. */
+    private fun nextService(reason: String): Boolean {
+        if (svc + 1 >= services.size) return false
+        svc++
+        prefs.edit().putInt("recSvc", svc).apply()
+        release()
+        errorsInARow = 0; soundMs = 0; gotWords = false
+        onStatus("$reason — thử dịch vụ nhận giọng khác (${svc + 1}/${services.size})…")
+        restart(300)
+        return true
+    }
+
+    /** Diagnostics shown in the status line, so a screenshot tells what is happening. */
+    private fun diag() = "dịch vụ: $svcName · mic ${maxDb.toInt()} dB" + (if (lastError != 0) " · lỗi $lastError" else "")
+
     private fun create(l: Int): SpeechRecognizer {
         builtLevel = l
-        if (l == 0) return SpeechRecognizer.createOnDeviceSpeechRecognizer(context).also { it.setRecognitionListener(this) }
-        // Prefer Google's recognizer: other vendors' services often fail when restarted quickly.
-        val services = context.packageManager
-            .queryIntentServices(Intent(RecognitionService.SERVICE_INTERFACE), 0)
-        val google = services.firstOrNull { it.serviceInfo.packageName == "com.google.android.googlequicksearchbox" }
-            ?: services.firstOrNull { it.serviceInfo.packageName.startsWith("com.google.") }
-        val r = if (google != null) {
-            SpeechRecognizer.createSpeechRecognizer(
-                context, ComponentName(google.serviceInfo.packageName, google.serviceInfo.name)
-            )
-        } else SpeechRecognizer.createSpeechRecognizer(context)
+        if (l == 0) {
+            svcName = "on-device"
+            return SpeechRecognizer.createOnDeviceSpeechRecognizer(context).also { it.setRecognitionListener(this) }
+        }
+        if (svc >= services.size) svc = 0
+        val c = services[svc]
+        svcName = c?.packageName?.substringAfterLast('.') ?: "mặc định"
+        val r = if (c != null) SpeechRecognizer.createSpeechRecognizer(context, c)
+            else SpeechRecognizer.createSpeechRecognizer(context)
         r.setRecognitionListener(this)
         return r
     }
@@ -160,12 +191,15 @@ class ContinuousRecognizer(
         handler.postDelayed(sessionTimeout, 15000)
     }
 
-    private val readyTimeout = Runnable { if (running) stepDown("Bộ nhận giọng không phản hồi") }
+    private val readyTimeout = Runnable {
+        if (running && !stepDown("Bộ nhận giọng không phản hồi")) nextService("Dịch vụ $svcName không phản hồi")
+    }
 
     /** No words, no result and no error for 15 s: step down, or at least restart. */
     private val sessionTimeout = Runnable {
         if (!running) return@Runnable
-        if (!stepDown("Bộ nhận giọng không trả kết quả")) { release(); restart(100) }
+        if (!stepDown("Bộ nhận giọng không trả kết quả") &&
+            !(maxDb > 6f && nextService("Dịch vụ $svcName không ra chữ"))) { release(); restart(100) }
     }
 
     private fun restart(delayMs: Long = 0) {
@@ -182,13 +216,13 @@ class ContinuousRecognizer(
             onGiveUp("$message — đã dừng sau nhiều lần thử")
             return
         }
-        onStatus("$message, đang thử lại…")
+        onStatus("$message, đang thử lại… (${diag()})")
         restart(300L * errorsInARow)
     }
 
     override fun onReadyForSpeech(params: Bundle?) {
         handler.removeCallbacks(readyTimeout)
-        onStatus(levelText(builtLevel))
+        onStatus(levelText(builtLevel) + "  (" + diag() + ")")
     }
 
     override fun onBeginningOfSpeech() {}
@@ -197,6 +231,7 @@ class ContinuousRecognizer(
         val now = System.currentTimeMillis()
         val dt = if (lastRms == 0L) 0 else (now - lastRms).coerceAtMost(200)
         lastRms = now
+        if (rmsdB > maxDb) maxDb = rmsdB
         if (rmsdB > 6f && !gotWords) {
             soundMs += dt
             // Several seconds of speech-level sound and not one word: this level is not working.
@@ -234,6 +269,7 @@ class ContinuousRecognizer(
     override fun onError(error: Int) {
         if (!running) return
         handler.removeCallbacks(readyTimeout)
+        if (error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) lastError = error
         onFinal("")
         when (error) {
             // Silence: not an error for continuous listening.
@@ -243,11 +279,13 @@ class ContinuousRecognizer(
             }
             12, 13 -> { // ERROR_LANGUAGE_NOT_SUPPORTED, ERROR_LANGUAGE_UNAVAILABLE
                 if (stepDown("Máy chưa hỗ trợ ngôn ngữ này ở cách nghe hiện tại")) return
+                if (nextService("Dịch vụ $svcName chưa có ngôn ngữ $langTag")) return
                 running = false; release()
                 onGiveUp("Máy chưa hỗ trợ nhận giọng nói ngôn ngữ $langTag. Vào Cài đặt → Google → Giọng nói để tải ngôn ngữ, hoặc cập nhật ứng dụng Google — hoặc dùng chế độ 🎧 Gemini nghe")
             }
             else -> {
                 if (errorsInARow >= 1 && stepDown(errorText(error))) return
+                if (errorsInARow >= 2 && nextService(errorText(error) + " ở $svcName")) return
                 release() // stuck recognizers are common; start from a clean one
                 retryAfterError(errorText(error))
             }
