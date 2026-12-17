@@ -236,6 +236,7 @@ class MainActivity : AppCompatActivity() {
         )
         swNoisy.isChecked = prefs.getBoolean("noisy", false)
         capture.noisy = swNoisy.isChecked
+        capture.sensitivity = prefs.getInt("sens", 1)
         swNoisy.setOnCheckedChangeListener { _, on ->
             prefs.edit().putBoolean("noisy", on).apply()
             capture.noisy = on
@@ -579,6 +580,11 @@ class MainActivity : AppCompatActivity() {
         val flash = RadioButton(this).apply { text = "Flash mới nhất — dịch hay hơn, ít lượt free"; id = View.generateViewId() }
         val group = RadioGroup(this).apply { addView(lite); addView(flash) }
         group.check(if (prefs.getBoolean("lite", true)) lite.id else flash.id)
+        val sensNames = arrayOf("Thường", "Cao", "Rất cao (nghe cả giọng nhỏ, xa)")
+        val sens = android.widget.Spinner(this).apply {
+            adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, sensNames)
+            setSelection(prefs.getInt("sens", 1))
+        }
         val bilingual = android.widget.CheckBox(this).apply {
             text = "Thử nghe song ngữ ở chế độ ⚡ Nhanh (Android 13+, thử nghiệm — tắt nếu chế độ Nhanh không nghe)"
             isChecked = prefs.getBoolean("bilingualRec", false)
@@ -600,6 +606,8 @@ class MainActivity : AppCompatActivity() {
             addView(TextView(context).apply { text = "\nModel (tự chọn bản mới nhất)"; alpha = 0.7f })
             addView(group)
             addView(bilingual)
+            addView(TextView(context).apply { text = "\nĐộ nhạy micro khi 🎧 Gemini nghe"; alpha = 0.7f })
+            addView(sens)
         }
         AlertDialog.Builder(this)
             .setTitle("Cài đặt · phiên bản ${BuildConfig.VERSION_NAME}")
@@ -611,8 +619,10 @@ class MainActivity : AppCompatActivity() {
                     .putString("gkeys", keys.joinToString("\n") { "${it.first}: ${it.second}" })
                     .putBoolean("lite", group.checkedRadioButtonId == lite.id)
                     .putBoolean("bilingualRec", bilingual.isChecked)
+                    .putInt("sens", sens.selectedItemPosition)
                     .apply()
                 if (bilingual.isChecked) prefs.edit().putInt("recLevel3", 0).apply()  // try again from the top
+                capture.sensitivity = sens.selectedItemPosition
                 updateModeHint()
                 rebuildTranslator()
             }

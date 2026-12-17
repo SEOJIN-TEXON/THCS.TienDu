@@ -30,6 +30,8 @@ class AudioCapture(
     private val onError: (String) -> Unit,
 ) {
     @Volatile var noisy = false
+    /** 0 = normal, 1 = high, 2 = very high: how soft a voice may be and still be recorded. */
+    @Volatile var sensitivity = 1
     @Volatile private var running = false
     private var thread: Thread? = null
 
@@ -75,6 +77,12 @@ class AudioCapture(
         var silentFrames = 0
         var chunkFrames = 0
         var frameNo = 0
+        // Rumble filter for the audio we send; speech-band filters for the voice detector, so
+        // machine hum, fans and traffic rumble no longer look like voices (or hide soft ones).
+        val rumble = Biquad.highPass(RATE, 120.0)
+        val bandLo = Biquad.highPass(RATE, 300.0)
+        val bandHi = Biquad.lowPass(RATE, 3400.0)
+        var gateGain = 1.0
 
         fun flush(force: Boolean) {
             val needed = if (noisy) NOISY_SPEECH_FRAMES else MIN_SPEECH_FRAMES
@@ -88,9 +96,15 @@ class AudioCapture(
             val n = rec.read(frame, 0, FRAME)
             if (n <= 0) continue
             var sum = 0.0
-            for (i in 0 until n) sum += frame[i].toDouble() * frame[i]
-            val rms = sqrt(sum / n)
-            onLevel((rms / 4000.0).coerceIn(0.0, 1.0).toFloat())
+            val clean = DoubleArray(n)
+            for (i in 0 until n) {
+                val x = rumble.apply(frame[i].toDouble())
+                clean[i] = x
+                val v = bandHi.apply(bandLo.apply(x))
+                sum += v * v
+            }
+            val rms = sqrt(sum / n)    // voice-band level
+            onLevel((rms / 3000.0).coerceIn(0.0, 1.0).toFloat())
 
             history.addLast(rms); if (history.size > 150) history.removeFirst()
             if (++frameNo % 10 == 0 && history.size >= 25) {
@@ -98,14 +112,27 @@ class AudioCapture(
                 noise = max(sorted[sorted.size * 15 / 100], 30.0)
             }
             // Sensitive thresholds: soft speech starts a recording; Gemini decides if it was words.
-            val startLevel = max(max(noise * 1.6, noise + 70), 110.0)
-            val keepLevel = max(noise * 1.25, noise + 35)
+            val (mul, add, floor) = when (sensitivity) {
+                0 -> Triple(1.6, 70.0, 110.0)
+                2 -> Triple(1.3, 30.0, 50.0)
+                else -> Triple(1.45, 45.0, 75.0)
+            }
+            val startLevel = max(max(noise * mul, noise + add), floor)
+            val keepLevel = max(noise * 1.15, noise + add / 2)
+
+            // Gentle noise gate: frames at the noise floor are turned down (not muted, so the
+            // start of a soft word survives); smoothed to avoid clicks.
+            val gateTarget = if (rms < noise * 1.15) 0.35 else 1.0
+            for (i in 0 until n) {
+                gateGain += (gateTarget - gateGain) * (if (gateTarget > gateGain) 0.05 else 0.002)
+                frame[i] = (clean[i] * gateGain).toInt().coerceIn(-32768, 32767).toShort()
+            }
 
             if (noisy) {
                 // Steady pieces; cut at a dip after 3 s, or at 6 s regardless. Only pieces
                 // with clear voice above the noise are sent: pure noise makes Gemini invent speech.
                 write(chunk, frame.copyOf(n)); chunkFrames++
-                if (rms > max(noise * 1.5, noise + 90)) speechFrames++
+                if (rms > max(noise * (mul - 0.05), noise + add)) speechFrames++
                 val dip = rms < noise * 1.3
                 if ((chunkFrames >= NOISY_MIN_FRAMES && dip) || chunkFrames >= NOISY_MAX_FRAMES) flush(false)
                 continue
@@ -129,6 +156,29 @@ class AudioCapture(
             if (silentFrames >= pauseNeeded || chunkFrames >= HARD_MAX_FRAMES) flush(false)
         }
         if (inSpeech || (noisy && chunkFrames > 25)) flush(false)
+    }
+
+    /** Second-order IIR filter (RBJ audio-EQ cookbook). */
+    private class Biquad(val b0: Double, val b1: Double, val b2: Double, val a1: Double, val a2: Double) {
+        private var x1 = 0.0; private var x2 = 0.0; private var y1 = 0.0; private var y2 = 0.0
+        fun apply(x: Double): Double {
+            val y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+            x2 = x1; x1 = x; y2 = y1; y1 = y
+            return y
+        }
+        companion object {
+            private fun make(rate: Int, f: Double, high: Boolean): Biquad {
+                val w = 2 * Math.PI * f / rate
+                val alpha = kotlin.math.sin(w) / (2 * 0.7071)
+                val c = kotlin.math.cos(w)
+                val a0 = 1 + alpha
+                val b0 = if (high) (1 + c) / 2 else (1 - c) / 2
+                val b1 = if (high) -(1 + c) else 1 - c
+                return Biquad(b0 / a0, b1 / a0, b0 / a0, -2 * c / a0, (1 - alpha) / a0)
+            }
+            fun highPass(rate: Int, f: Double) = make(rate, f, true)
+            fun lowPass(rate: Int, f: Double) = make(rate, f, false)
+        }
     }
 
     /** Raises quiet recordings so Gemini hears distant voices (gain capped at 8x). */
