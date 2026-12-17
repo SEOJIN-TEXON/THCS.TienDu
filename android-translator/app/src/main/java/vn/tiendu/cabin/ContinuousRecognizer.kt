@@ -100,14 +100,14 @@ class ContinuousRecognizer(
             val other = otherTag
             if (other != null) {
                 if (Build.VERSION.SDK_INT >= 33) {
-                    putExtra(RecognizerIntent.EXTRA_EXTRA_ADDITIONAL_LANGUAGES, arrayOf(other))
+                    putExtra("android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES", arrayOf(other))
                 }
                 if (Build.VERSION.SDK_INT >= 34) {
                     val both = arrayListOf(langTag, other)
-                    putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION, true)
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_DETECTION_ALLOWED_LANGUAGES, both)
-                    putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_SWITCH, RecognizerIntent.LANGUAGE_SWITCH_QUICK_RESPONSE)
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_SWITCH_ALLOWED_LANGUAGES, both)
+                    putExtra("android.speech.extra.ENABLE_LANGUAGE_DETECTION", true)
+                    putStringArrayListExtra("android.speech.extra.LANGUAGE_DETECTION_ALLOWED_LANGUAGES", both)
+                    putExtra("android.speech.extra.ENABLE_LANGUAGE_SWITCH", "quick_response")
+                    putStringArrayListExtra("android.speech.extra.LANGUAGE_SWITCH_ALLOWED_LANGUAGES", both)
                 }
             }
         }
@@ -145,7 +145,7 @@ class ContinuousRecognizer(
     override fun onEvent(eventType: Int, params: Bundle?) {}
 
     override fun onLanguageDetection(results: Bundle) {
-        results.getString(SpeechRecognizer.DETECTED_LANGUAGE)?.let { onLanguage?.invoke(it) }
+        results.getString("detected_language")?.let { onLanguage?.invoke(it) }
     }
 
     /** The on-device recognizer failed: fall back to the normal one for the rest of the session. */

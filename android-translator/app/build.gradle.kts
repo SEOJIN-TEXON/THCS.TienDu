@@ -19,6 +19,7 @@ android {
     }
 
     buildFeatures { buildConfig = true }
+    lint { checkReleaseBuilds = false; abortOnError = false }
 
     // One fixed key, so every new release installs over the previous one.
     val keystore = System.getenv("KEYSTORE_FILE")

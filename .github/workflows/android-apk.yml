@@ -49,10 +49,17 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: |
           [ -n "$KEYSTORE_FILE" ] || unset KEYSTORE_FILE
+          set -o pipefail
           gradle :app:assembleRelease --no-daemon \
             -PversionCode=${{ steps.ver.outputs.code }} \
             -PversionName=${{ steps.ver.outputs.name }} \
-            -PupdateRepo=${{ github.repository }}
+            -PupdateRepo=${{ github.repository }} 2>&1 | tee build.log || {
+            # Surface compiler errors as public annotations (logs need sign-in).
+            grep -E "^e: |error:|What went wrong" -A3 build.log | head -40 | while IFS= read -r l; do
+              echo "::error::$l"
+            done
+            exit 1
+          }
           cp app/build/outputs/apk/release/app-release.apk "DichCabin-${{ steps.ver.outputs.name }}.apk"
 
       - uses: actions/upload-artifact@v4
