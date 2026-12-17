@@ -21,13 +21,18 @@ data class HeardItem(val speaker: Int, val lang: String, val source: String, val
  *   translates in both directions of the language pair.
  */
 class GeminiTranslator(
-    keys: List<String>,
+    /** (name, key) pairs; the name is only shown to the user. */
+    namedKeys: List<Pair<String, String>>,
     private val preferLite: Boolean,
     /** Status messages for the user; called on a worker thread. */
     private val onInfo: (String) -> Unit,
 ) {
-    private val keys = keys.distinct()
+    private val named = namedKeys.distinctBy { it.second }
+    private val keys = named.map { it.second }
+    private val names = named.map { it.first }
     private val restUntil = LongArray(this.keys.size)
+    private val used = IntArray(this.keys.size)       // requests sent since the app started
+    private val invalid = BooleanArray(this.keys.size)
     private var current = 0
     private val pool = Executors.newFixedThreadPool(4)
 
@@ -127,6 +132,21 @@ class GeminiTranslator(
 
     fun shutdown() = pool.shutdownNow()
 
+    /** One line per key: name, state and requests sent this session. */
+    fun keyReport(): String {
+        val now = System.currentTimeMillis()
+        val fmt = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
+        return keys.indices.joinToString("\n") { i ->
+            val state = when {
+                invalid[i] -> "✗ không hợp lệ"
+                restUntil[i] > now -> "⏸ hết lượt, dùng lại lúc ${fmt.format(java.util.Date(restUntil[i]))}"
+                i == current -> "▶ đang dùng"
+                else -> "✓ sẵn sàng"
+            }
+            "${names[i]}: $state · ${used[i]} lượt"
+        }
+    }
+
     // ---------- retries and key rotation ----------
 
     private fun runWithKeys(onError: (String) -> Unit, call: (String) -> Unit) {
@@ -135,6 +155,7 @@ class GeminiTranslator(
         while (attempts++ < keys.size * 2 + 4) {
             val (i, key) = nextKey() ?: run { onError("Tất cả key đều hết lượt, thử lại sau ít phút"); return }
             try {
+                used[i]++
                 call(key)
                 return
             } catch (e: HttpError) {
@@ -146,13 +167,14 @@ class GeminiTranslator(
                         val perDay = e.body.contains("PerDay", ignoreCase = true)
                         rest(i, if (perDay) 6 * HOUR else MINUTE)
                         throttledUntil = System.currentTimeMillis() + 2 * MINUTE
-                        onInfo("Key #${i + 1} hết lượt ${if (perDay) "trong ngày" else "tạm thời"}${switchText(i)}")
+                        onInfo("Key «${names[i]}» hết lượt ${if (perDay) "trong ngày" else "tạm thời"}${switchText(i)}")
                     }
                     e.code == 503 || e.code == 500 -> Thread.sleep(800)
                     e.code == 401 || e.code == 403 || e.body.contains("API_KEY_INVALID") ||
                         e.body.contains("API key not valid", ignoreCase = true) -> {
                         rest(i, 365 * 24 * HOUR)
-                        onInfo("Key #${i + 1} không hợp lệ (${e.code})${switchText(i)}")
+                        invalid[i] = true
+                        onInfo("Key «${names[i]}» không hợp lệ (${e.code})${switchText(i)}")
                     }
                     else -> { onError("HTTP ${e.code} ${e.googleMessage()}"); return }
                 }
@@ -169,7 +191,7 @@ class GeminiTranslator(
     private fun switchText(i: Int): String {
         val now = System.currentTimeMillis()
         val next = keys.indices.map { (i + 1 + it) % keys.size }.firstOrNull { restUntil[it] <= now }
-        return if (next == null || next == i) "" else ", chuyển sang key #${next + 1}"
+        return if (next == null || next == i) "" else ", chuyển sang «${names[next]}»"
     }
 
     @Synchronized private fun rest(i: Int, ms: Long) {
@@ -223,7 +245,7 @@ class GeminiTranslator(
             if (e.code == 400 && sendThinkingConfig && e.body.contains("thinking", ignoreCase = true)) {
                 sendThinkingConfig = false; selfTest(); return
             }
-            onInfo("✗ Key #${i + 1}, $model: HTTP ${e.code} ${e.googleMessage()}")
+            onInfo("✗ Key «${names[i]}», $model: HTTP ${e.code} ${e.googleMessage()}")
         } catch (e: Exception) {
             onInfo("✗ Không kết nối được Gemini: ${e.message ?: e.javaClass.simpleName}")
         }

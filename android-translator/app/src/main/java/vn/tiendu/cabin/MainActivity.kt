@@ -524,9 +524,34 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- settings ----------
 
-    private fun savedKeys(): List<String> =
-        (prefs.getString("gkeys", null) ?: prefs.getString("gkey", "")).orEmpty()
-            .split('\n', ',', ' ', ';').map { it.trim() }.filter { it.isNotEmpty() }
+    /**
+     * Keys as (name, key). One per line, optionally named: "Tên: AIza…" or "Tên = AIza…".
+     * Unnamed keys are called "Key 1", "Key 2"…
+     */
+    private fun parseKeys(text: String): List<Pair<String, String>> {
+        val out = mutableListOf<Pair<String, String>>()
+        for (raw in text.lines()) {
+            val line = raw.trim()
+            if (line.isEmpty()) continue
+            val keyRx = Regex("AIza[0-9A-Za-z_\\-]{20,}")
+            val found = keyRx.findAll(line).map { it.value }.toList()
+            if (found.isEmpty()) {           // not a Google key format: take the last word as key
+                val parts = line.split(Regex("[:=\\s]+")).filter { it.isNotEmpty() }
+                if (parts.isEmpty()) continue
+                val name = parts.dropLast(1).joinToString(" ")
+                out += (name.ifBlank { "Key ${out.size + 1}" }) to parts.last()
+                continue
+            }
+            val name = line.substringBefore(found[0]).trim().trimEnd(':', '=', '-', ' ').trim()
+            found.forEachIndexed { j, k ->
+                out += (if (name.isNotBlank() && j == 0) name else "Key ${out.size + 1}") to k
+            }
+        }
+        return out.distinctBy { it.second }
+    }
+
+    private fun savedKeys(): List<Pair<String, String>> =
+        parseKeys((prefs.getString("gkeys", null) ?: prefs.getString("gkey", "")).orEmpty())
 
     private fun rebuildTranslator() {
         translator?.shutdown()
@@ -542,13 +567,13 @@ class MainActivity : AppCompatActivity() {
     private fun showSettings() {
         val pad = (16 * resources.displayMetrics.density).toInt()
         val keyInput = EditText(this).apply {
-            hint = "Mỗi dòng một Gemini API key (AIza…)"
+            hint = "Mỗi dòng một key, có thể đặt tên:\nKey chính: AIza…\nKey Lan: AIza…"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
                 InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            minLines = 3
+            minLines = 4
             maxLines = 8
             textSize = 13f
-            setText(savedKeys().joinToString("\n"))
+            setText(savedKeys().joinToString("\n") { "${it.first}: ${it.second}" })
         }
         val lite = RadioButton(this).apply { text = "Flash-Lite mới nhất — nhanh, nhiều lượt free"; id = View.generateViewId() }
         val flash = RadioButton(this).apply { text = "Flash mới nhất — dịch hay hơn, ít lượt free"; id = View.generateViewId() }
@@ -563,9 +588,15 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, 0)
             addView(TextView(context).apply {
-                text = "API key (hết lượt key này sẽ tự chuyển sang key sau)"; alpha = 0.7f
+                text = "API key — đặt tên để theo dõi; hết lượt key này sẽ tự chuyển sang key sau.\nMỗi key nên tạo ở một Google account/project khác thì mới cộng thêm lượt free."; alpha = 0.7f
             })
             addView(keyInput)
+            translator?.keyReport()?.let { report ->
+                addView(TextView(context).apply {
+                    text = "\nTình trạng key (từ lúc mở app)\n$report"
+                    textSize = 13f
+                })
+            }
             addView(TextView(context).apply { text = "\nModel (tự chọn bản mới nhất)"; alpha = 0.7f })
             addView(group)
             addView(bilingual)
@@ -575,10 +606,9 @@ class MainActivity : AppCompatActivity() {
             .setNeutralButton("Kiểm tra cập nhật") { _, _ -> updater.check(manual = true) }
             .setView(box)
             .setPositiveButton("Lưu") { _, _ ->
-                val keys = keyInput.text.toString().split('\n', ',', ' ', ';')
-                    .map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                val keys = parseKeys(keyInput.text.toString())
                 prefs.edit()
-                    .putString("gkeys", keys.joinToString("\n"))
+                    .putString("gkeys", keys.joinToString("\n") { "${it.first}: ${it.second}" })
                     .putBoolean("lite", group.checkedRadioButtonId == lite.id)
                     .putBoolean("bilingualRec", bilingual.isChecked)
                     .apply()
