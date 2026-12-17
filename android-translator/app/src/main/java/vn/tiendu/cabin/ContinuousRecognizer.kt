@@ -40,7 +40,8 @@ class ContinuousRecognizer(
     private var otherTag: String? = null
     private var errorsInARow = 0
 
-    private var level = prefs.getInt("recLevel", if (Build.VERSION.SDK_INT >= 34) 0 else 1)
+    /** Bilingual levels are opt-in (Settings): on some phones they listen silently forever. */
+    private var level = 2
     private var builtLevel = -1
     /** Time with sound but no words this session; too much means this level doesn't work. */
     private var soundMs = 0L
@@ -57,6 +58,7 @@ class ContinuousRecognizer(
         running = true
         errorsInARow = 0
         soundMs = 0; gotWords = false
+        level = if (prefs.getBoolean("bilingualRec", false)) prefs.getInt("recLevel3", 0) else 2
         listen()
     }
 
@@ -94,7 +96,7 @@ class ContinuousRecognizer(
         val l = effectiveLevel()
         if (l >= 2) return false
         level = l + 1
-        prefs.edit().putInt("recLevel", level).apply()
+        prefs.edit().putInt("recLevel3", level).apply()
         release()
         soundMs = 0; gotWords = false; errorsInARow = 0
         onStatus("$reason — chuyển sang cách nghe khác (${level + 1}/3)…")
@@ -153,11 +155,18 @@ class ContinuousRecognizer(
             retryAfterError("Lỗi khởi động nhận giọng nói: ${e.message}")
             return
         }
-        // A recognizer that never gets ready is silently broken on this phone.
+        // A recognizer that never gets ready, or never answers, is silently broken on this phone.
         handler.postDelayed(readyTimeout, 5000)
+        handler.postDelayed(sessionTimeout, 15000)
     }
 
     private val readyTimeout = Runnable { if (running) stepDown("Bộ nhận giọng không phản hồi") }
+
+    /** No words, no result and no error for 15 s: step down, or at least restart. */
+    private val sessionTimeout = Runnable {
+        if (!running) return@Runnable
+        if (!stepDown("Bộ nhận giọng không trả kết quả")) { release(); restart(100) }
+    }
 
     private fun restart(delayMs: Long = 0) {
         if (!running) return
@@ -206,7 +215,11 @@ class ContinuousRecognizer(
     override fun onPartialResults(partialResults: Bundle?) {
         val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             ?.firstOrNull().orEmpty()
-        if (text.isNotBlank()) { errorsInARow = 0; gotWords = true; onPartial(text) }
+        if (text.isNotBlank()) {
+            errorsInARow = 0; gotWords = true
+            handler.removeCallbacks(sessionTimeout); handler.postDelayed(sessionTimeout, 15000)
+            onPartial(text)
+        }
     }
 
     override fun onResults(results: Bundle?) {

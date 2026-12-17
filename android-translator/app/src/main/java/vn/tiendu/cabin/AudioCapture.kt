@@ -76,7 +76,8 @@ class AudioCapture(
         var frameNo = 0
 
         fun flush(force: Boolean) {
-            if (force || speechFrames >= MIN_SPEECH_FRAMES) {
+            val needed = if (noisy) NOISY_SPEECH_FRAMES else MIN_SPEECH_FRAMES
+            if (force || speechFrames >= needed) {
                 onChunk(wav(normalize(chunk.toByteArray())), chunkFrames * FRAME / RATE.toDouble())
             }
             chunk.reset(); inSpeech = false; speechFrames = 0; silentFrames = 0; chunkFrames = 0; loudRun = 0
@@ -99,11 +100,12 @@ class AudioCapture(
             val keepLevel = max(noise * 1.4, noise + 70)
 
             if (noisy) {
-                // Steady pieces; cut at a dip after 3 s, or at 6 s regardless.
+                // Steady pieces; cut at a dip after 3 s, or at 6 s regardless. Only pieces
+                // with clear voice above the noise are sent: pure noise makes Gemini invent speech.
                 write(chunk, frame.copyOf(n)); chunkFrames++
-                if (rms > keepLevel) speechFrames++
+                if (rms > max(noise * 1.8, noise + 150)) speechFrames++
                 val dip = rms < noise * 1.3
-                if ((chunkFrames >= NOISY_MIN_FRAMES && dip) || chunkFrames >= NOISY_MAX_FRAMES) flush(true)
+                if ((chunkFrames >= NOISY_MIN_FRAMES && dip) || chunkFrames >= NOISY_MAX_FRAMES) flush(false)
                 continue
             }
 
@@ -124,7 +126,7 @@ class AudioCapture(
             val pauseNeeded = if (chunkFrames > SOFT_MAX_FRAMES) SHORT_PAUSE_FRAMES else PAUSE_FRAMES
             if (silentFrames >= pauseNeeded || chunkFrames >= HARD_MAX_FRAMES) flush(false)
         }
-        if (inSpeech || (noisy && chunkFrames > 25)) flush(noisy)
+        if (inSpeech || (noisy && chunkFrames > 25)) flush(false)
     }
 
     /** Raises quiet recordings so Gemini hears distant voices (gain capped at 8x). */
@@ -133,7 +135,7 @@ class AudioCapture(
         val s = ShortArray(buf.remaining()).also { buf.get(it) }
         var peak = 1
         for (v in s) peak = max(peak, abs(v.toInt()))
-        val gain = (26000.0 / peak).coerceIn(1.0, 8.0)
+        val gain = (20000.0 / peak).coerceIn(1.0, 3.0)  // more would turn noise into "voices"
         if (gain < 1.05) return pcm
         val out = ByteBuffer.allocate(pcm.size).order(ByteOrder.LITTLE_ENDIAN)
         for (v in s) out.putShort((v * gain).toInt().coerceIn(-32768, 32767).toShort())
@@ -164,6 +166,7 @@ class AudioCapture(
         const val SOFT_MAX_FRAMES = 200       // 4 s
         const val HARD_MAX_FRAMES = 400       // 8 s: cut even without a pause
         const val MIN_SPEECH_FRAMES = 15      // ignore clicks and coughs under 300 ms
+        const val NOISY_SPEECH_FRAMES = 30    // noisy mode: at least 0.6 s of clear voice
         const val NOISY_MIN_FRAMES = 150      // noisy mode: pieces of 3–6 s
         const val NOISY_MAX_FRAMES = 300
     }

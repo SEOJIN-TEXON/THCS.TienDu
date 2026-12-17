@@ -97,6 +97,7 @@ class GeminiTranslator(
                 listOf(textPart(prompt), JSONObject().put("inline_data",
                     JSONObject().put("mime_type", "audio/wav").put("data", b64))),
                 json = false,
+                temperature = 0.0,
             )
             val sb = StringBuilder()
             stream(key, body) { delta ->
@@ -295,8 +296,8 @@ class GeminiTranslator(
 
     private fun textPart(t: String) = JSONObject().put("text", t)
 
-    private fun request(system: String, parts: List<JSONObject>, json: Boolean): String {
-        val gen = JSONObject().put("temperature", 0.3)
+    private fun request(system: String, parts: List<JSONObject>, json: Boolean, temperature: Double = 0.3): String {
+        val gen = JSONObject().put("temperature", temperature)
         if (sendThinkingConfig) {
             val m = model
             gen.put("thinkingConfig",
@@ -374,7 +375,8 @@ class GeminiTranslator(
 
     private fun audioRules(a: Lang, b: Lang) = """
         You are a professional interpreter listening to a short audio clip cut from a live conversation between ${a.name} and ${b.name} speakers. Several people may talk, sometimes over each other.
-        The clip may be recorded in a noisy place (machines, traffic, other conversations far away) and may start or end in the middle of a word. Focus on the nearest, clearest voices talking to each other; ignore distant chatter and noise. If a word is unclear, choose the most likely one from the context and the glossary.
+        The clip may be recorded in a noisy place (machines, traffic, other conversations far away) and may start or end in the middle of a word. Focus on the nearest, clearest voices talking to each other; ignore distant chatter and noise.
+        MOST IMPORTANT: transcribe only words you actually hear in this clip. Never invent, guess or complete a sentence. The <domain>, <glossary>, <examples> and <transcript> are only there to spell and translate words you clearly hear; they are not things that were said. If the clip holds only noise, music, or speech too faint or unclear to make out, output nothing at all. Outputting nothing is always better than a made-up line.
         For each speaker turn in the clip, in the order spoken:
         - speaker: a number for the voice. Use the numbers from <transcript> when it is clearly the same person (same voice, same language, continuing the same thought); give a new voice the next unused number. Split the clip into separate turns whenever the voice changes.
         - lang: the main language of the turn as a short code ("${a.tag.take(2)}", "${b.tag.take(2)}", "en", …).

@@ -253,7 +253,10 @@ class MainActivity : AppCompatActivity() {
         tvModeHint.text = if (audioMode)
             "Gemini nghe trực tiếp: chính xác hơn, tách màu từng người nói, dịch 2 chiều ${flagOf(source.tag)} ⇄ ${flagOf(target.tag)}. Chậm hơn 1–3 giây, tốn lượt free hơn."
         else
-            "Điện thoại nghe song ngữ, tự nhận ${flagOf(source.tag)} hay ${flagOf(target.tag)} và dịch 2 chiều. Nhanh nhất (tốt nhất trên Android 14+), không tách người nói."
+            if (prefs.getBoolean("bilingualRec", false))
+                "Điện thoại thử nghe song ngữ ${flagOf(source.tag)} ⇄ ${flagOf(target.tag)}, tự đổi chiều dịch. Nhanh nhất, không tách người nói."
+            else
+                "Điện thoại nghe ${flagOf(source.tag)}, dịch sang ${flagOf(target.tag)} (câu có chữ ${flagOf(target.tag)} tự dịch ngược lại). Nhanh nhất. Hai bên nói 2 thứ tiếng → dùng 🎧 Gemini nghe."
     }
 
     // ---------- listening ----------
@@ -408,6 +411,8 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun norm(t: String) = t.lowercase().filter { it.isLetterOrDigit() }
+
     private fun removeCard(c: Card) {
         cards.remove(c); llConversation.removeView(c.view)
     }
@@ -416,8 +421,11 @@ class MainActivity : AppCompatActivity() {
      * Shows the turns Gemini has heard so far in this utterance's bubbles (one per turn),
      * growing as the reply streams in; [final] marks them complete for read-aloud.
      */
-    private fun fill(group: MutableList<Card>, items: List<HeardItem>, final: Boolean) {
+    private fun fill(group: MutableList<Card>, heard: List<HeardItem>, final: Boolean) {
         if (group.isEmpty() || cards.indexOf(group[0]) < 0) return  // cleared meanwhile
+        // A turn identical to one already shown is almost always made up: drop it.
+        val shown = cards.filter { it !in group }.takeLast(10).map { norm(it.srcText()) }.toSet()
+        val items = heard.filter { norm(it.source) !in shown }
         if (items.isEmpty()) {
             if (final) { group.forEach { removeCard(it) }; group.clear(); speakReady() }
             return
@@ -517,6 +525,11 @@ class MainActivity : AppCompatActivity() {
         val flash = RadioButton(this).apply { text = "Flash mới nhất — dịch hay hơn, ít lượt free"; id = View.generateViewId() }
         val group = RadioGroup(this).apply { addView(lite); addView(flash) }
         group.check(if (prefs.getBoolean("lite", true)) lite.id else flash.id)
+        val bilingual = android.widget.CheckBox(this).apply {
+            text = "Thử nghe song ngữ ở chế độ ⚡ Nhanh (Android 13+, thử nghiệm — tắt nếu chế độ Nhanh không nghe)"
+            isChecked = prefs.getBoolean("bilingualRec", false)
+            setPadding(0, pad / 2, 0, 0)
+        }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, 0)
@@ -526,6 +539,7 @@ class MainActivity : AppCompatActivity() {
             addView(keyInput)
             addView(TextView(context).apply { text = "\nModel (tự chọn bản mới nhất)"; alpha = 0.7f })
             addView(group)
+            addView(bilingual)
         }
         AlertDialog.Builder(this)
             .setTitle("Cài đặt · phiên bản ${BuildConfig.VERSION_NAME}")
@@ -537,7 +551,10 @@ class MainActivity : AppCompatActivity() {
                 prefs.edit()
                     .putString("gkeys", keys.joinToString("\n"))
                     .putBoolean("lite", group.checkedRadioButtonId == lite.id)
+                    .putBoolean("bilingualRec", bilingual.isChecked)
                     .apply()
+                if (bilingual.isChecked) prefs.edit().putInt("recLevel3", 0).apply()  // try again from the top
+                updateModeHint()
                 rebuildTranslator()
             }
             .setNegativeButton("Huỷ", null)
