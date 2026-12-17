@@ -29,11 +29,14 @@ class GeminiTranslator(
     private val keys = keys.distinct()
     private val restUntil = LongArray(this.keys.size)
     private var current = 0
-    private val pool = Executors.newFixedThreadPool(3)
+    private val pool = Executors.newFixedThreadPool(4)
 
     @Volatile var model: String = if (preferLite) ALIAS_LITE else ALIAS_FLASH
         private set
     @Volatile private var sendThinkingConfig = true
+    /** Until when (ms) a key hit its rate limit: the caller sends bigger fragments meanwhile. */
+    @Volatile var throttledUntil = 0L
+        private set
 
     init {
         pool.execute { refreshModel(); selfTest() }
@@ -53,7 +56,8 @@ class GeminiTranslator(
     ) = pool.execute {
         runWithKeys(onError) { key ->
             val body = request(
-                systemPrompt(textRules(source, target), profile, target),
+                systemPrompt(textRules(source, target), profile, target,
+                    fragment + " " + context.joinToString(" ") { it.first }),
                 listOf(textPart(textPrompt(fragment, context, source, target, profile))),
                 json = false,
             )
@@ -141,6 +145,7 @@ class GeminiTranslator(
                     e.code == 429 -> {
                         val perDay = e.body.contains("PerDay", ignoreCase = true)
                         rest(i, if (perDay) 6 * HOUR else MINUTE)
+                        throttledUntil = System.currentTimeMillis() + 2 * MINUTE
                         onInfo("Key #${i + 1} hết lượt ${if (perDay) "trong ngày" else "tạm thời"}${switchText(i)}")
                     }
                     e.code == 503 || e.code == 500 -> Thread.sleep(800)
@@ -233,7 +238,7 @@ class GeminiTranslator(
                 val methods = m.optJSONArray("supportedGenerationMethods")
                 methods != null && (0 until methods.length()).any { methods.getString(it) == "generateContent" }
             }.map { it.getString("name").removePrefix("models/") }
-        } finally { conn.disconnect() }
+        } finally { runCatching { conn.inputStream.close() } }
     }
 
     // ---------- HTTP ----------
@@ -285,7 +290,7 @@ class GeminiTranslator(
                     if (line.startsWith("data:")) textOf(JSONObject(line.removePrefix("data:").trim()), onDelta)
                 }
             }
-        } finally { conn.disconnect() }
+        } finally { runCatching { conn.inputStream.close() } }
     }
 
     private fun generate(key: String, body: String): String {
@@ -294,7 +299,7 @@ class GeminiTranslator(
             val sb = StringBuilder()
             textOf(JSONObject(conn.inputStream.bufferedReader().readText())) { sb.append(it) }
             return sb.toString()
-        } finally { conn.disconnect() }
+        } finally { runCatching { conn.inputStream.close() } }
     }
 
     // ---------- prompts ----------
@@ -327,14 +332,32 @@ class GeminiTranslator(
             .toString()
     }
 
-    private fun systemPrompt(rules: String, profile: Profile?, target: Lang) = buildString {
+    /** Warms DNS + TLS so the first translation does not pay for the handshake. */
+    fun warmUp() = pool.execute {
+        val key = keys.firstOrNull() ?: return@execute
+        try { listModels(key) } catch (_: Exception) {}
+    }
+
+    /** Glossary lines whose terms occur in [text]; all lines if the glossary is short. */
+    private fun relevantGlossary(glossary: String, text: String?): String {
+        val lines = glossary.lines().filter { it.isNotBlank() }
+        if (text == null || lines.size <= 15) return glossary.trim()
+        val t = text.lowercase()
+        return lines.filter { line ->
+            line.split('=', ',', ';', '/', '(', ')').map { it.trim().lowercase() }
+                .any { term -> term.length >= 2 && t.contains(term) }
+        }.joinToString("\n")
+    }
+
+    private fun systemPrompt(rules: String, profile: Profile?, target: Lang, text: String? = null) = buildString {
         append(rules)
         if (profile != null && profile.context.isNotBlank()) {
             append("\n\n<domain>\n").append(profile.context.trim()).append("\n</domain>")
         }
-        if (profile != null && profile.glossary.isNotBlank()) {
+        val gloss = if (profile != null && profile.glossary.isNotBlank()) relevantGlossary(profile.glossary, text) else ""
+        if (gloss.isNotBlank()) {
             append("\n\n<glossary note=\"preferred terms; each line gives the same term in several languages separated by '='. Use the term in the language you are writing\">\n")
-            append(profile.glossary.trim().take(6000)).append("\n</glossary>")
+            append(gloss.take(6000)).append("\n</glossary>")
         }
     }
 

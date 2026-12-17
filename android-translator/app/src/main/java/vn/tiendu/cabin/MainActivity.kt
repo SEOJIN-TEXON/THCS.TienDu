@@ -7,6 +7,8 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.text.InputType
@@ -283,12 +285,14 @@ class MainActivity : AppCompatActivity() {
             tvStatus.text = "🎧 Đang nghe — mỗi khi người nói ngừng, Gemini sẽ dịch đoạn đó"
             capture.start()
         } else {
+            translator?.warmUp()
             recognizer.start(source.tag, target.tag)
         }
     }
 
     private fun stopListening() {
         listening = false
+        ui.removeCallbacks(flushPause)
         recognizer.stop()
         capture.stop()          // sends the last unfinished utterance, if any
         if (pendingTail.isNotBlank()) onFinal(pendingTail)
@@ -314,11 +318,35 @@ class MainActivity : AppCompatActivity() {
 
     private fun join(toks: List<String>, lang: Lang) = toks.joinToString(if (lang.noSpaces) "" else " ")
 
+    private val ui = Handler(Looper.getMainLooper())
+    private var lastToks: List<String> = emptyList()
+    private var lastSide: Lang? = null
+
+    /** Speaker paused briefly: translate what is pending without waiting for the final result. */
+    private val flushPause = Runnable {
+        val side = lastSide ?: return@Runnable
+        if (listening && lastToks.size > committed) {
+            submit(join(lastToks.subList(committed, lastToks.size), side), side)
+            committed = lastToks.size
+            pendingTail = ""
+            showLive()
+        }
+    }
+
     private fun onPartial(text: String) {
         val side = sideOf(text)
         val toks = tokens(text, side)
-        val chunk = if (side.noSpaces) CHUNK_CHARS else CHUNK_WORDS
-        val tail = if (side.noSpaces) 4 else 2 // last tokens of a partial result still change often
+        // Small fragments = fast first words; bigger ones while the free quota is throttled.
+        val throttled = (translator?.throttledUntil ?: 0L) > System.currentTimeMillis()
+        val chunk = when {
+            side.noSpaces -> if (throttled) CHUNK_CHARS * 2 else CHUNK_CHARS
+            else -> if (throttled) CHUNK_WORDS * 2 else CHUNK_WORDS
+        }
+        val tail = if (side.noSpaces) 2 else 1 // last tokens of a partial result still change often
+        lastToks = toks
+        lastSide = side
+        ui.removeCallbacks(flushPause)
+        if (toks.size > committed) ui.postDelayed(flushPause, PAUSE_MS)
         if (toks.size - committed >= chunk + tail) {
             val end = toks.size - tail
             submit(join(toks.subList(committed, end), side), side)
@@ -329,6 +357,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onFinal(text: String) {
+        ui.removeCallbacks(flushPause)
         val side = sideOf(text)
         val toks = tokens(text, side)
         if (toks.size > committed) submit(join(toks.subList(committed, toks.size), side), side)
@@ -691,7 +720,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
-        const val CHUNK_WORDS = 10
-        const val CHUNK_CHARS = 24
+        const val CHUNK_WORDS = 6
+        const val CHUNK_CHARS = 14
+        const val PAUSE_MS = 650L
     }
 }
