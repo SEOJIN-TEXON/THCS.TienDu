@@ -161,9 +161,7 @@ class GeminiTranslator(
     ) = pool.execute {
         runWithKeys(onError) { key ->
             val prompt = textPrompt(sentence, context, from, to, profile)
-                .replace("<fragment>", "<draft>$draft</draft>
-
-<sentence>")
+                .replace("<fragment>", "<draft>$draft</draft>\n\n<sentence>")
                 .replace("</fragment>", "</sentence>")
             val body = request(
                 systemPrompt(refineRules(from, to), profile, to, sentence + " " + context.joinToString(" ") { it.first }),
