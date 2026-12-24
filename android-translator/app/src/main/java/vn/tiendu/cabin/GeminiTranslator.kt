@@ -9,7 +9,7 @@ import java.net.URL
 import java.util.concurrent.Executors
 
 /** One speaker turn returned by "Gemini listens" mode. */
-data class HeardItem(val speaker: Int, val lang: String, val source: String, val translation: String)
+data class HeardItem(val speaker: Int, val lang: String, val source: String, val translation: String, val sure: Int = 5)
 
 /**
  * Talks to the Gemini API free tier.
@@ -26,6 +26,8 @@ class GeminiTranslator(
     private val preferLite: Boolean,
     /** Status messages for the user; called on a worker thread. */
     private val onInfo: (String) -> Unit,
+    /** Send a tiny test request on start and report it through [onInfo]. */
+    test: Boolean = true,
 ) {
     private val named = namedKeys.distinctBy { it.second }
     private val keys = named.map { it.second }
@@ -39,12 +41,15 @@ class GeminiTranslator(
     @Volatile var model: String = if (preferLite) ALIAS_LITE else ALIAS_FLASH
         private set
     @Volatile private var sendThinkingConfig = true
+    /** Best full Flash model, for careful second passes. */
+    @Volatile var refineModel: String = ALIAS_FLASH
+        private set
     /** Until when (ms) a key hit its rate limit: the caller sends bigger fragments meanwhile. */
     @Volatile var throttledUntil = 0L
         private set
 
     init {
-        pool.execute { refreshModel(); selfTest() }
+        pool.execute { refreshModel(); if (test) selfTest() }
     }
 
     // ---------- public API ----------
@@ -127,10 +132,134 @@ class GeminiTranslator(
         val speaker = p[0].filter { it.isDigit() }.toIntOrNull() ?: 1
         val sure = p[2].filter { it.isDigit() }.toIntOrNull() ?: 3
         if (sure <= 2) return@mapNotNull null
-        HeardItem(speaker, p[1].trim(), p[3].trim(), p[4].trim())
+        HeardItem(speaker, p[1].trim(), p[3].trim(), p[4].trim(), sure)
     }.filter { it.source.isNotEmpty() || it.translation.isNotEmpty() }
 
     fun shutdown() = pool.shutdownNow()
+
+    // ---------- second passes ("chuốt lại") ----------
+
+    /** Runs [call] with the careful Flash model, falling back to the fast one if Flash is unavailable. */
+    private fun careful(call: (m: String) -> String): String {
+        val m = refineModel
+        if (m == model) return call(model)
+        return try { call(m) } catch (e: HttpError) {
+            if (e.code == 429 || e.code == 404 || e.code == 400) call(model) else throw e
+        }
+    }
+
+    /** Re-translates a whole sentence that fast mode translated piece by piece. */
+    fun refineText(
+        sentence: String,
+        draft: String,
+        context: List<Pair<String, String?>>,
+        from: Lang,
+        to: Lang,
+        profile: Profile?,
+        onResult: (String) -> Unit,
+        onError: (String) -> Unit,
+    ) = pool.execute {
+        runWithKeys(onError) { key ->
+            val prompt = textPrompt(sentence, context, from, to, profile)
+                .replace("<fragment>", "<draft>$draft</draft>
+
+<sentence>")
+                .replace("</fragment>", "</sentence>")
+            val body = request(
+                systemPrompt(refineRules(from, to), profile, to, sentence + " " + context.joinToString(" ") { it.first }),
+                listOf(textPart(prompt)), json = false, temperature = 0.2,
+            )
+            onResult(generate(key, body).trim())
+        }
+    }
+
+    /** Listens to a clip again with the careful model, correcting the quick [draft]. */
+    fun refineAudio(
+        wav: ByteArray,
+        history: List<String>,
+        draft: List<HeardItem>,
+        source: Lang,
+        target: Lang,
+        profile: Profile?,
+        onResult: (List<HeardItem>) -> Unit,
+        onError: (String) -> Unit,
+    ) = pool.execute {
+        val b64 = Base64.encodeToString(wav, Base64.NO_WRAP)
+        runWithKeys(onError) { key ->
+            val prompt = buildString {
+                if (history.isNotEmpty()) {
+                    append("<transcript note=\"what was said just before this clip\">\n")
+                    history.forEach { append(it).append('\n') }
+                    append("</transcript>\n\n")
+                }
+                append("<draft note=\"a quick first listen by a faster model; may be wrong\">\n")
+                draft.forEach { append("${it.speaker}|${it.lang}|${it.sure}|${it.source}|${it.translation}\n") }
+                append("</draft>\n\n")
+                append("Listen to the attached clip again carefully and output the corrected lines.")
+            }
+            val text = careful { m ->
+                generate(key, request(
+                    systemPrompt(audioRules(source, target) + "\n" + AUDIO_REFINE, profile, target),
+                    listOf(textPart(prompt), JSONObject().put("inline_data",
+                        JSONObject().put("mime_type", "audio/wav").put("data", b64))),
+                    json = false, temperature = 0.0, m = m,
+                ), m)
+            }
+            onResult(parseTurns(text))
+        }
+    }
+
+    /**
+     * Revises the translations of a finished session with the whole conversation in view.
+     * [onResult] gets one translation per item (null = keep the old one).
+     */
+    fun refineSession(
+        items: List<HistoryItem>,
+        profile: Profile?,
+        onProgress: (done: Int, total: Int) -> Unit,
+        onResult: (List<String?>) -> Unit,
+        onError: (String) -> Unit,
+    ) = pool.execute {
+        val out = MutableList<String?>(items.size) { null }
+        val step = 30
+        var failed: String? = null
+        var start = 0
+        while (start < items.size && failed == null) {
+            val end = minOf(items.size, start + step)
+            val before = items.subList(maxOf(0, start - 6), start)
+            runWithKeys({ failed = it }) { key ->
+                val prompt = buildString {
+                    if (before.isNotEmpty()) {
+                        append("<earlier note=\"already revised, for context only\">\n")
+                        before.forEach { append("${speakerNameOf(it.speaker)}: ${it.source} → ${it.translation}\n") }
+                        append("</earlier>\n\n")
+                    }
+                    append("<lines>\n")
+                    for (i in start until end) {
+                        val item = items[i]
+                        append("$i|${speakerNameOf(item.speaker)}|${item.srcTag.take(2)}>${item.tgtTag.take(2)}|")
+                            .append(item.source.replace('|', '/')).append('|').append(item.translation.replace('|', '/')).append('\n')
+                    }
+                    append("</lines>")
+                }
+                val text = careful { m ->
+                    generate(key, request(systemPrompt(SESSION_RULES.replace("SHARED_RULES", sharedRules), profile,
+                        langOf(items[start].tgtTag), items.subList(start, end).joinToString(" ") { it.source }),
+                        listOf(textPart(prompt)), json = false, temperature = 0.2, m = m), m)
+                }
+                for (line in text.lines()) {
+                    val p = line.trim().split('|', limit = 2)
+                    val n = p.getOrNull(0)?.trim()?.toIntOrNull() ?: continue
+                    val t = p.getOrNull(1)?.trim().orEmpty()
+                    if (n in start until end && t.isNotEmpty()) out[n] = t
+                }
+            }
+            start = end
+            onProgress(start, items.size)
+        }
+        failed?.let { onError(it) }
+        onResult(out)
+    }
 
     /** One line per key: name, state and requests sent this session. */
     fun keyReport(): String {
@@ -232,6 +361,7 @@ class GeminiTranslator(
         val lite = text.filter { it.contains("lite") }
         val full = text.filterNot { it.contains("lite") }
         val picked = (if (preferLite) best(lite) ?: best(full) else best(full) ?: best(lite)) ?: return
+        refineModel = best(full) ?: picked
         if (picked != model) { model = picked; sendThinkingConfig = true }
     }
 
@@ -315,8 +445,8 @@ class GeminiTranslator(
         } finally { runCatching { conn.inputStream.close() } }
     }
 
-    private fun generate(key: String, body: String): String {
-        val conn = post("$BASE/models/$model:generateContent", key, body, 40_000)
+    private fun generate(key: String, body: String, m: String = model): String {
+        val conn = post("$BASE/models/$m:generateContent", key, body, 60_000)
         try {
             val sb = StringBuilder()
             textOf(JSONObject(conn.inputStream.bufferedReader().readText())) { sb.append(it) }
@@ -328,10 +458,11 @@ class GeminiTranslator(
 
     private fun textPart(t: String) = JSONObject().put("text", t)
 
-    private fun request(system: String, parts: List<JSONObject>, json: Boolean, temperature: Double = 0.3): String {
+    private fun request(
+        system: String, parts: List<JSONObject>, json: Boolean, temperature: Double = 0.3, m: String = model,
+    ): String {
         val gen = JSONObject().put("temperature", temperature)
         if (sendThinkingConfig) {
-            val m = model
             gen.put("thinkingConfig",
                 if (m.contains("2.5") || m.contains("2.0")) JSONObject().put("thinkingBudget", 0)
                 else JSONObject().put("thinkingLevel", "minimal"))
@@ -423,6 +554,14 @@ class GeminiTranslator(
         Reply with the translation only: no quotes, notes, labels or explanations. If the fragment holds only filler sounds or repeats text already translated, reply with nothing.
     """.trimIndent().replace("SHARED_RULES", sharedRules)
 
+    private fun refineRules(from: Lang, to: Lang) = """
+        You are a senior interpreter checking a live translation from ${from.name} into ${to.name}.
+        <sentence> is one complete utterance from automatic speech recognition. <draft> is the quick translation made piece by piece while it was being spoken, so it may be choppy, repeat itself, or miss the meaning of the whole sentence. The <context> block shows what was said just before.
+        Write the best final translation of the whole <sentence>: natural, spoken, idiomatic ${to.name} that keeps the speaker's meaning and tone, consistent with the context and the terminology. If the sentence is actually in ${to.name}, translate it into ${from.name} instead. Silently fix obvious recognition errors. Never add anything that was not said.
+        SHARED_RULES
+        Reply with the translation only: no quotes, notes, labels or explanations.
+    """.trimIndent().replace("SHARED_RULES", sharedRules)
+
     private fun audioRules(a: Lang, b: Lang) = """
         You are a professional interpreter listening to a short audio clip cut from a live conversation between ${a.name} and ${b.name} speakers. Several people may talk, sometimes over each other.
         The clip may be recorded in a noisy place (machines, traffic, other conversations far away) and may start or end in the middle of a word. Focus on the nearest, clearest voices talking to each other; ignore distant chatter and noise. The audio was turned up to make soft voices audible: a quiet but clear voice is real speech, transcribe it.
@@ -446,5 +585,18 @@ class GeminiTranslator(
         private const val HOUR = 60 * MINUTE
         const val ALIAS_LITE = "gemini-flash-lite-latest"
         const val ALIAS_FLASH = "gemini-flash-latest"
+
+        private val AUDIO_REFINE = """
+            This is a second, careful listen. The <draft> lines were written by a faster model after one quick listen; they may contain misheard words, wrong speaker splits, wrong translations, or lines that were never said. Listen to the whole clip again and output the corrected lines in the same format. Keep a draft line only if you really hear it; drop it otherwise. Add turns the draft missed. Rate sure honestly for what you heard yourself.
+        """.trimIndent()
+
+        private val SESSION_RULES = """
+            You are a senior interpreter revising the transcript of a finished interpreted conversation.
+            Each line in <lines> is: number|speaker|from>to language codes|what was said|draft translation. The drafts were made live, one fragment at a time, without the whole conversation in view.
+            Using the whole conversation as context, write the best final translation of each line into its target language: correct meaning, consistent terminology across the conversation, natural spoken style, and forms of address that fit who is talking to whom. Do not change what was said and never add content.
+            SHARED_RULES
+            Output exactly one line per input line, in this form and nothing else: number|translation
+            Never use the character | inside the translation.
+        """.trimIndent()
     }
 }

@@ -20,6 +20,9 @@
                 android:text="⇄" android:textSize="22sp" android:textColor="@color/primary" />
             <Spinner android:id="@+id/spTarget" android:layout_width="0dp"
                 android:layout_height="48dp" android:layout_weight="1" />
+            <Button android:id="@+id/btnHistory" style="?attr/materialIconButtonStyle"
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="📜" android:textSize="20sp" android:contentDescription="Lịch sử" />
             <Button android:id="@+id/btnSettings" style="?attr/materialIconButtonStyle"
                 android:layout_width="wrap_content" android:layout_height="wrap_content"
                 android:text="⚙" android:textSize="22sp" android:textColor="@color/text_soft" />

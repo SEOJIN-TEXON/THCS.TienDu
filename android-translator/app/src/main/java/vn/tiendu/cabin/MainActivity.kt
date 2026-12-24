@@ -49,6 +49,15 @@ class MainActivity : AppCompatActivity() {
         var pending = false          // audio sent, waiting for Gemini
         var error: String? = null
         var showName = true          // fast mode shows only the languages
+        val created = System.currentTimeMillis()
+        var refinedTr: String? = null  // translation after the second pass
+        var refining = false
+        var refined = false
+        var doubt = false            // the second listen could not confirm it
+        var sure = 5                 // Gemini's own rating, audio mode
+        var wav: ByteArray? = null   // audio mode: the clip this bubble came from
+        var group: MutableList<Card>? = null  // audio mode: bubbles from the same clip
+        var hs: LiveSession? = null  // history session this bubble belongs to
         val view = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(10), dp(14), dp(12))
@@ -65,13 +74,14 @@ class MainActivity : AppCompatActivity() {
         init {
             view.addView(tvHead); view.addView(tvSrc); view.addView(tvTr)
             view.setOnLongClickListener { correct(this); true }
+            view.setOnClickListener { cardMenu(this) }
         }
 
         val complete get() = closed && !pending && segs.all { it.done }
 
         fun srcText() = segs.joinToString(if (noSpacesTag(srcTag)) "" else " ") { it.src }
 
-        fun trText() = segs.joinToString(if (noSpacesTag(tgtTag)) "" else " ") { s ->
+        fun trText() = refinedTr ?: segs.joinToString(if (noSpacesTag(tgtTag)) "" else " ") { s ->
             when {
                 s.error != null -> "[⚠]"
                 s.text.isEmpty() && !s.done -> "…"
@@ -87,10 +97,16 @@ class MainActivity : AppCompatActivity() {
                 setStroke(dp(2), (color and 0x00FFFFFF) or 0x55000000)
             }
             tvHead.setTextColor(color)
+            val mark = when {
+                refining -> "   ✨ đang chuốt…"
+                doubt -> "   ⚠ chưa chắc"
+                refined -> "   ✓"
+                else -> ""
+            }
             tvHead.text = when {
                 pending -> "🎧 Gemini đang nghe và dịch…"
-                showName -> "● ${speakerName(speaker)}   ${flagOf(srcTag)} → ${flagOf(tgtTag)}"
-                else -> "● ${flagOf(srcTag)} → ${flagOf(tgtTag)}"
+                showName -> "● ${speakerName(speaker)}   ${flagOf(srcTag)} → ${flagOf(tgtTag)}$mark"
+                else -> "● ${flagOf(srcTag)} → ${flagOf(tgtTag)}$mark"
             }
             val src = srcText()
             tvSrc.text = src
@@ -98,7 +114,13 @@ class MainActivity : AppCompatActivity() {
             tvTr.setTextColor(color)
             tvTr.text = error?.let { "⚠ $it" } ?: trText()
             tvTr.visibility = if (pending && error == null) View.GONE else View.VISIBLE
+            if (complete) touchHistory(this)
         }
+    }
+
+    /** The history session being recorded, and the bubbles that belong to it. */
+    private class LiveSession(val meta: HistorySession) {
+        val cards = mutableListOf<Card>()
     }
 
     private lateinit var spSource: Spinner
@@ -144,12 +166,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
-    private val speakerColors = intArrayOf(
-        0xFF1A73E8.toInt(), 0xFFD93025.toInt(), 0xFF188038.toInt(),
-        0xFF8E24AA.toInt(), 0xFFE37400.toInt(), 0xFF00838F.toInt(), 0xFF5D4037.toInt(),
-    )
-    private fun speakerColor(s: Int) = if (s <= 0) 0xFF1F2328.toInt() else speakerColors[(s - 1) % speakerColors.size]
-    private fun speakerName(s: Int) = if (s <= 0) "Người nói" else "Người $s"
+    private fun speakerColor(s: Int) = speakerColorOf(s)
+    private fun speakerName(s: Int) = speakerNameOf(s)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -211,6 +229,11 @@ class MainActivity : AppCompatActivity() {
         updateModeHint()
 
         findViewById<Button>(R.id.btnSettings).setOnClickListener { showSettings() }
+        findViewById<Button>(R.id.btnHistory).setOnClickListener {
+            flushHistory.run()
+            startActivity(android.content.Intent(this, HistoryActivity::class.java))
+        }
+        historyStore.purge(prefs.getInt("histDays", 0))
         findViewById<Button>(R.id.btnClear).setOnClickListener { clearAll() }
         btnMic.setOnClickListener { if (listening) stopListening() else requestStart() }
 
@@ -278,6 +301,8 @@ class MainActivity : AppCompatActivity() {
     private fun startListening() {
         listening = true
         committed = 0
+        liveSession = LiveSession(HistorySession(System.currentTimeMillis(), "",
+            activeProfile?.name.orEmpty(), if (audioMode) "audio" else "fast", source.tag, target.tag))
         btnMic.text = "⏹  Dừng"
         btnMic.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.stop))
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -298,6 +323,8 @@ class MainActivity : AppCompatActivity() {
         capture.stop()          // sends the last unfinished utterance, if any
         if (pendingTail.isNotBlank()) onFinal(pendingTail)
         closeCurrentCard()
+        liveSession?.let { markDirty(it) }
+        liveSession = null
         pbLevel.visibility = View.GONE
         tvLive.visibility = View.GONE
         btnMic.text = "🎤  Bắt đầu"
@@ -375,14 +402,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun closeCurrentCard() {
-        currentCard?.let { it.closed = true; it.render() }
+        currentCard?.let { it.closed = true; it.render(); maybeRefineFast(it) }
         currentCard = null
         speakReady()
     }
 
     private fun newCard(speaker: Int, srcTag: String, tgtTag: String, at: Int = cards.size): Card {
         val c = Card(speaker, srcTag, tgtTag)
+        c.hs = liveSession
+        liveSession?.cards?.add(c)
         cards.add(at, c)
+        cards.dropLast(30).forEach { it.wav = null }   // keep audio only for recent bubbles
         llConversation.addView(c.view, at)
         c.render()
         scrollDown()
@@ -408,6 +438,7 @@ class MainActivity : AppCompatActivity() {
                 seg.error = err
                 if (err != null) tvTrStatus.text = "✗ Lỗi dịch: $err"
                 card.render(); speakReady()
+                maybeRefineFast(card)
             }
         }
         // Watchdog: never leave a piece stuck on "…".
@@ -430,7 +461,13 @@ class MainActivity : AppCompatActivity() {
         }
         val group = mutableListOf(newCard(0, source.tag, target.tag).apply { pending = true; render() })
         tr.translateAudio(wav, history, source, target, activeProfile,
-            onUpdate = { items, final -> runOnUiThread { fill(group, items, final) } },
+            onUpdate = { items, final -> runOnUiThread {
+                fill(group, items, final)
+                if (final) {
+                    group.forEach { it.wav = wav; it.group = group }
+                    maybeRefineAudio(group)
+                }
+            } },
             onError = { msg -> runOnUiThread {
                 val card = group.firstOrNull() ?: return@runOnUiThread
                 group.drop(1).forEach { removeCard(it) }
@@ -445,6 +482,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun removeCard(c: Card) {
         cards.remove(c); llConversation.removeView(c.view)
+        c.hs?.let { it.cards.remove(c); markDirty(it) }
     }
 
     /**
@@ -471,6 +509,8 @@ class MainActivity : AppCompatActivity() {
             c.tgtTag = if (srcTag.take(2) == target.tag.take(2)) source.tag else target.tag
             c.segs.clear()
             c.segs += Seg(item.source).apply { text.append(item.translation); done = final }
+            c.refinedTr = null
+            c.sure = item.sure
             c.pending = false
             c.closed = final
             c.render()
@@ -480,6 +520,130 @@ class MainActivity : AppCompatActivity() {
             speakReady()
         }
         scrollDown()
+    }
+
+    // ---------- second pass: "chuốt lại" ----------
+
+    /** Fast mode: a sentence translated in several pieces is re-translated as a whole. */
+    private fun maybeRefineFast(c: Card) {
+        if (!prefs.getBoolean("refineFast", true) || c.wav != null) return
+        if (!c.closed || c.refined || c.refining || c.error != null || c.segs.size < 2) return
+        if (c.segs.any { !it.done || it.error != null }) return
+        refineCard(c)
+    }
+
+    /** Audio mode: 0 = off, 1 = when Gemini was not sure (default), 2 = every clip. */
+    private fun maybeRefineAudio(group: MutableList<Card>) {
+        val mode = prefs.getInt("refineAudio", 1)
+        if (mode == 0 || group.isEmpty()) return
+        if (mode == 1 && group.none { it.sure <= 3 }) return
+        refineCard(group[0])
+    }
+
+    private fun contextBefore(c: Card): List<Card> {
+        val i = cards.indexOf(c).let { if (it < 0) cards.size else it }
+        return cards.subList(0, i).filter { it.complete && it.error == null && it.group?.contains(c) != true }
+    }
+
+    private fun refineCard(c: Card) {
+        val tr = translator ?: run { tvTrStatus.text = "Nhập Gemini API key trong ⚙"; return }
+        val wav = c.wav
+        if (wav != null) {
+            val group = c.group ?: mutableListOf(c)
+            if (group.any { it.refining }) return
+            val history = contextBefore(group[0]).takeLast(8).map {
+                "${speakerName(it.speaker)} (${it.srcTag.take(2)}): ${it.srcText()} → ${it.trText()}"
+            }
+            val draft = group.map { HeardItem(it.speaker, it.srcTag.take(2), it.srcText(), it.trText(), it.sure) }
+            group.forEach { it.refining = true; it.render() }
+            tr.refineAudio(wav, history, draft, source, target, activeProfile,
+                onResult = { items -> runOnUiThread { applyAudioRefine(group, wav, items) } },
+                onError = { msg -> runOnUiThread {
+                    group.forEach { it.refining = false; it.render() }
+                    tvTrStatus.text = "✗ Chuốt lại lỗi: $msg"
+                } },
+            )
+            return
+        }
+        val sentence = c.srcText()
+        if (sentence.isBlank() || c.refining) return
+        val ctx = contextBefore(c).takeLast(3).map { it.srcText() to it.trText() }
+        c.refining = true; c.render()
+        tr.refineText(sentence, c.trText(), ctx, langOf(c.srcTag, source), langOf(c.tgtTag, target), activeProfile,
+            onResult = { t -> runOnUiThread {
+                c.refining = false
+                if (t.isNotBlank()) { c.refinedTr = t; c.refined = true }
+                c.render()
+            } },
+            onError = { msg -> runOnUiThread {
+                c.refining = false; c.render()
+                tvTrStatus.text = "✗ Chuốt lại lỗi: $msg"
+            } },
+        )
+    }
+
+    private fun applyAudioRefine(group: MutableList<Card>, wav: ByteArray, items: List<HeardItem>) {
+        if (group.isEmpty() || cards.indexOf(group[0]) < 0) return
+        if (items.isEmpty()) {   // the careful listen heard nothing clear: keep the draft, flagged
+            group.forEach { it.refining = false; it.doubt = true; it.render() }
+            return
+        }
+        fill(group, items, true)
+        val hs = group.firstNotNullOfOrNull { it.hs }
+        group.forEach {
+            if (it.hs == null && hs != null) { it.hs = hs; hs.cards += it }
+            it.wav = wav; it.group = group
+            it.refining = false; it.refined = true; it.doubt = false
+            it.render()
+        }
+    }
+
+    /** Tap on a bubble. */
+    private fun cardMenu(c: Card) {
+        if (c.pending) return
+        val canRefine = c.wav != null || c.srcText().isNotBlank()
+        val items = mutableListOf<Pair<String, () -> Unit>>()
+        if (canRefine) items += "✨ Chuốt lại câu này" to { c.refined = false; c.doubt = false; refineCard(c) }
+        items += "✎ Sửa và dạy app" to { correct(c) }
+        items += "📋 Sao chép" to {
+            val clip = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            clip.setPrimaryClip(android.content.ClipData.newPlainText("cabin", c.srcText() + "\n→ " + c.trText()))
+            tvTrStatus.text = "Đã sao chép"
+        }
+        AlertDialog.Builder(this).setItems(items.map { it.first }.toTypedArray()) { _, i -> items[i].second() }.show()
+    }
+
+    // ---------- history ----------
+
+    private val historyStore by lazy { HistoryStore(this) }
+    private var liveSession: LiveSession? = null
+    private val dirtySessions = mutableSetOf<LiveSession>()
+    private val flushHistory = Runnable {
+        for (ls in dirtySessions) writeSession(ls)
+        dirtySessions.clear()
+    }
+
+    private fun touchHistory(c: Card) { c.hs?.let { markDirty(it) } }
+
+    private fun markDirty(ls: LiveSession) {
+        dirtySessions += ls
+        ui.removeCallbacks(flushHistory)
+        ui.postDelayed(flushHistory, 1000)
+    }
+
+    private fun writeSession(ls: LiveSession) {
+        val ordered = ls.cards.sortedBy { c -> cards.indexOf(c).let { i -> if (i < 0) Int.MAX_VALUE else i } }
+        val items = ordered.filter { it.complete && it.error == null && it.trText().isNotBlank() }.map {
+            HistoryItem(it.created, it.speaker, it.srcTag, it.tgtTag,
+                it.srcText(), it.trText(), it.refined)
+        }
+        // Keep a title the user gave the session in the history screen meanwhile.
+        historyStore.load(ls.meta.id)?.let { if (it.title.isNotBlank()) ls.meta.title = it.title }
+        if (items.isEmpty()) { historyStore.delete(ls.meta.id); return }
+        ls.meta.items = items
+        ls.meta.end = items.maxOf { it.time }.coerceAtLeast(ls.meta.end)
+        if (ls === liveSession) ls.meta.end = System.currentTimeMillis()
+        runCatching { historyStore.save(ls.meta) }
     }
 
     // ---------- conversation ----------
@@ -525,34 +689,7 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- settings ----------
 
-    /**
-     * Keys as (name, key). One per line, optionally named: "Tên: AIza…" or "Tên = AIza…".
-     * Unnamed keys are called "Key 1", "Key 2"…
-     */
-    private fun parseKeys(text: String): List<Pair<String, String>> {
-        val out = mutableListOf<Pair<String, String>>()
-        for (raw in text.lines()) {
-            val line = raw.trim()
-            if (line.isEmpty()) continue
-            val keyRx = Regex("AIza[0-9A-Za-z_\\-]{20,}")
-            val found = keyRx.findAll(line).map { it.value }.toList()
-            if (found.isEmpty()) {           // not a Google key format: take the last word as key
-                val parts = line.split(Regex("[:=\\s]+")).filter { it.isNotEmpty() }
-                if (parts.isEmpty()) continue
-                val name = parts.dropLast(1).joinToString(" ")
-                out += (name.ifBlank { "Key ${out.size + 1}" }) to parts.last()
-                continue
-            }
-            val name = line.substringBefore(found[0]).trim().trimEnd(':', '=', '-', ' ').trim()
-            found.forEachIndexed { j, k ->
-                out += (if (name.isNotBlank() && j == 0) name else "Key ${out.size + 1}") to k
-            }
-        }
-        return out.distinctBy { it.second }
-    }
-
-    private fun savedKeys(): List<Pair<String, String>> =
-        parseKeys((prefs.getString("gkeys", null) ?: prefs.getString("gkey", "")).orEmpty())
+    private fun savedKeys() = vn.tiendu.cabin.savedKeys(prefs)
 
     private fun rebuildTranslator() {
         translator?.shutdown()
@@ -585,6 +722,15 @@ class MainActivity : AppCompatActivity() {
             adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, sensNames)
             setSelection(prefs.getInt("sens", 1))
         }
+        val refineFast = android.widget.CheckBox(this).apply {
+            text = "✨ Chế độ Nhanh: dịch lại cả câu cho liền mạch sau khi người nói ngừng"
+            isChecked = prefs.getBoolean("refineFast", true)
+        }
+        val refineAudio = android.widget.Spinner(this).apply {
+            adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item,
+                arrayOf("Tắt", "Tự động khi Gemini không chắc", "Luôn chuốt lại mọi câu"))
+            setSelection(prefs.getInt("refineAudio", 1))
+        }
         val bilingual = android.widget.CheckBox(this).apply {
             text = "Thử nghe song ngữ ở chế độ ⚡ Nhanh (Android 13+, thử nghiệm — tắt nếu chế độ Nhanh không nghe)"
             isChecked = prefs.getBoolean("bilingualRec", false)
@@ -608,11 +754,17 @@ class MainActivity : AppCompatActivity() {
             addView(bilingual)
             addView(TextView(context).apply { text = "\nĐộ nhạy micro khi 🎧 Gemini nghe"; alpha = 0.7f })
             addView(sens)
+            addView(TextView(context).apply { text = "\nChuốt lại bản dịch"; alpha = 0.7f })
+            addView(refineFast)
+            addView(TextView(context).apply {
+                text = "🎧 Gemini nghe — nghe lại đoạn ghi âm bằng model Flash (tốn thêm lượt):"; textSize = 13f
+            })
+            addView(refineAudio)
         }
         AlertDialog.Builder(this)
             .setTitle("Cài đặt · phiên bản ${BuildConfig.VERSION_NAME}")
             .setNeutralButton("Kiểm tra cập nhật") { _, _ -> updater.check(manual = true) }
-            .setView(box)
+            .setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("Lưu") { _, _ ->
                 val keys = parseKeys(keyInput.text.toString())
                 prefs.edit()
@@ -620,6 +772,8 @@ class MainActivity : AppCompatActivity() {
                     .putBoolean("lite", group.checkedRadioButtonId == lite.id)
                     .putBoolean("bilingualRec", bilingual.isChecked)
                     .putInt("sens", sens.selectedItemPosition)
+                    .putBoolean("refineFast", refineFast.isChecked)
+                    .putInt("refineAudio", refineAudio.selectedItemPosition)
                     .apply()
                 if (bilingual.isChecked) prefs.edit().putInt("recLevel3", 0).apply()  // try again from the top
                 capture.sensitivity = sens.selectedItemPosition
@@ -743,6 +897,7 @@ class MainActivity : AppCompatActivity() {
                 p.examples += Example(card.srcTag, card.tgtTag, s, t)
                 card.segs.clear()
                 card.segs += Seg(s).apply { text.append(t); done = true }
+                card.refinedTr = null; card.refined = true; card.doubt = false
                 card.error = null
                 card.render()
                 saveProfiles()
@@ -751,7 +906,13 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButton("Huỷ", null).show()
     }
 
+    override fun onPause() {
+        super.onPause()
+        flushHistory.run()
+    }
+
     override fun onDestroy() {
+        flushHistory.run()
         recognizer.destroy()
         capture.stop()
         translator?.shutdown()
