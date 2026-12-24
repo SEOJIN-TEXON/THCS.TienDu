@@ -704,14 +704,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun showSettings() {
         val pad = (16 * resources.displayMetrics.density).toInt()
-        val keyInput = EditText(this).apply {
-            hint = "Mỗi dòng một key, có thể đặt tên:\nKey chính: AIza…\nKey Lan: AIza…"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
-                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            minLines = 4
-            maxLines = 8
-            textSize = 13f
-            setText(savedKeys().joinToString("\n") { "${it.first}: ${it.second}" })
+        val keysButton = Button(this).apply {
+            text = "🔑 Quản lý key Gemini (${savedKeys().size} key) — thêm, đặt tên, xoá"
+            isAllCaps = false
+            setOnClickListener { showKeys() }
         }
         val lite = RadioButton(this).apply { text = "Flash-Lite mới nhất — nhanh, nhiều lượt free"; id = View.generateViewId() }
         val flash = RadioButton(this).apply { text = "Flash mới nhất — dịch hay hơn, ít lượt free"; id = View.generateViewId() }
@@ -740,15 +736,9 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, 0)
             addView(TextView(context).apply {
-                text = "API key — đặt tên để theo dõi; hết lượt key này sẽ tự chuyển sang key sau.\nMỗi key nên tạo ở một Google account/project khác thì mới cộng thêm lượt free."; alpha = 0.7f
+                text = "Gemini API key — hết lượt key này app tự chuyển sang key sau"; alpha = 0.7f
             })
-            addView(keyInput)
-            translator?.keyReport()?.let { report ->
-                addView(TextView(context).apply {
-                    text = "\nTình trạng key (từ lúc mở app)\n$report"
-                    textSize = 13f
-                })
-            }
+            addView(keysButton)
             addView(TextView(context).apply { text = "\nModel (tự chọn bản mới nhất)"; alpha = 0.7f })
             addView(group)
             addView(bilingual)
@@ -766,9 +756,7 @@ class MainActivity : AppCompatActivity() {
             .setNeutralButton("Kiểm tra cập nhật") { _, _ -> updater.check(manual = true) }
             .setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("Lưu") { _, _ ->
-                val keys = parseKeys(keyInput.text.toString())
                 prefs.edit()
-                    .putString("gkeys", keys.joinToString("\n") { "${it.first}: ${it.second}" })
                     .putBoolean("lite", group.checkedRadioButtonId == lite.id)
                     .putBoolean("bilingualRec", bilingual.isChecked)
                     .putInt("sens", sens.selectedItemPosition)
@@ -781,6 +769,116 @@ class MainActivity : AppCompatActivity() {
                 rebuildTranslator()
             }
             .setNegativeButton("Huỷ", null)
+            .show()
+    }
+
+    // ---------- Gemini keys ----------
+
+    private fun storeKeys(keys: List<Pair<String, String>>) {
+        prefs.edit().putString("gkeys", keys.joinToString("\n") { "${it.first}: ${it.second}" }).apply()
+        rebuildTranslator()
+    }
+
+    private fun maskKey(k: String) = if (k.length > 12) k.take(6) + "…" + k.takeLast(4) else "…"
+
+    /** List of keys: tap one to rename, test or delete it; add new ones. */
+    private fun showKeys() {
+        val keys = savedKeys()
+        val rows = keys.map { (name, k) ->
+            "🔑 $name\n     ${maskKey(k)}   ${translator?.statusOf(k) ?: ""}"
+        }.toTypedArray()
+        val b = AlertDialog.Builder(this)
+            .setTitle("Key Gemini (${keys.size})")
+            .setPositiveButton("＋ Thêm key") { _, _ -> addKey() }
+            .setNeutralButton("Tạo key mới…") { _, _ ->
+                runCatching { startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW,
+                    android.net.Uri.parse("https://aistudio.google.com/apikey"))) }
+            }
+            .setNegativeButton("Đóng", null)
+        if (rows.isEmpty()) b.setMessage("Chưa có key nào.\n\nBấm \"Tạo key mới…\" để mở Google AI Studio, tạo key miễn phí, copy rồi quay lại bấm \"＋ Thêm key\".\n\nMỗi key nên tạo ở một Google account khác thì mới cộng thêm lượt free.")
+        else b.setItems(rows) { _, i -> keyMenu(i) }
+        b.show()
+    }
+
+    private fun keyMenu(i: Int) {
+        val keys = savedKeys().toMutableList()
+        val (name, k) = keys.getOrNull(i) ?: return
+        val items = arrayOf("✏ Đổi tên", "🧪 Kiểm tra key", "⬆ Dùng key này trước", "🗑 Xoá key")
+        AlertDialog.Builder(this).setTitle("$name · ${maskKey(k)}").setItems(items) { _, w ->
+            when (w) {
+                0 -> {
+                    val et = EditText(this).apply { setText(name); setSingleLine() }
+                    AlertDialog.Builder(this).setTitle("Tên key")
+                        .setView(LinearLayout(this).apply { setPadding(dp(16), dp(8), dp(16), 0); addView(et, LinearLayout.LayoutParams(-1, -2)) })
+                        .setPositiveButton("Lưu") { _, _ ->
+                            keys[i] = et.text.toString().trim().ifBlank { name } to k
+                            storeKeys(keys); showKeys()
+                        }
+                        .setNegativeButton("Huỷ") { _, _ -> showKeys() }.show()
+                }
+                1 -> testKey(name, k) { showKeys() }
+                2 -> { keys.removeAt(i); keys.add(0, name to k); storeKeys(keys); showKeys() }
+                3 -> AlertDialog.Builder(this).setMessage("Xoá key \"$name\"?")
+                    .setPositiveButton("Xoá") { _, _ -> keys.removeAt(i); storeKeys(keys); showKeys() }
+                    .setNegativeButton("Huỷ") { _, _ -> showKeys() }.show()
+            }
+        }.show()
+    }
+
+    private fun testKey(name: String, k: String, then: () -> Unit = {}) {
+        tvTrStatus.text = "Đang kiểm tra key «$name»…"
+        Thread {
+            val err = GeminiTranslator.checkKey(k)
+            runOnUiThread {
+                tvTrStatus.text = if (err == null) "✓ Key «$name» hoạt động" else "✗ Key «$name»: $err"
+                android.widget.Toast.makeText(this, tvTrStatus.text, android.widget.Toast.LENGTH_LONG).show()
+                then()
+            }
+        }.start()
+    }
+
+    private fun addKey() {
+        val keys = savedKeys()
+        val name = EditText(this).apply { hint = "Tên để nhận biết, vd: Key Lan, Key cty"; setSingleLine() }
+        val key = EditText(this).apply {
+            hint = "Dán API key (AIza…)"
+            setSingleLine()
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        }
+        val paste = Button(this).apply {
+            text = "📋 Dán từ bộ nhớ tạm"; isAllCaps = false
+            setOnClickListener {
+                val clip = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                val t = clip.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                key.setText(Regex("AIza[0-9A-Za-z_\\-]{20,}").find(t)?.value ?: t.trim())
+            }
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), 0)
+            addView(label("Tên key")); addView(name)
+            addView(label("API key")); addView(key); addView(paste)
+            addView(label("Có thể dán nhiều key cùng lúc (mỗi dòng một key) — app tự đặt tên Key 1, Key 2…"))
+        }
+        AlertDialog.Builder(this).setTitle("＋ Thêm key Gemini").setView(box)
+            .setPositiveButton("Lưu và kiểm tra") { _, _ ->
+                val raw = key.text.toString().trim()
+                val found = Regex("AIza[0-9A-Za-z_\\-]{20,}").findAll(raw).map { it.value }.toList()
+                    .ifEmpty { listOf(raw).filter { it.length >= 20 && !it.contains(' ') } }
+                if (found.isEmpty()) { tvTrStatus.text = "Key không đúng dạng (key Gemini bắt đầu bằng AIza…)"; showKeys(); return@setPositiveButton }
+                val out = keys.toMutableList()
+                val added = mutableListOf<Pair<String, String>>()
+                for ((j, k) in found.withIndex()) {
+                    if (out.any { it.second == k }) continue
+                    var n = name.text.toString().trim().let { if (it.isNotBlank() && j == 0) it else "" }
+                    if (n.isBlank()) { var c = out.size + 1; while (out.any { it.first == "Key $c" }) c++; n = "Key $c" }
+                    out += n to k; added += n to k
+                }
+                if (added.isEmpty()) { tvTrStatus.text = "Key này đã có trong danh sách"; showKeys(); return@setPositiveButton }
+                storeKeys(out)
+                testKey(added[0].first, added[0].second) { showKeys() }
+            }
+            .setNegativeButton("Huỷ") { _, _ -> showKeys() }
             .show()
     }
 

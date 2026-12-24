@@ -260,18 +260,20 @@ class GeminiTranslator(
     }
 
     /** One line per key: name, state and requests sent this session. */
-    fun keyReport(): String {
-        val now = System.currentTimeMillis()
+    fun keyReport(): String = keys.joinToString("\n") { k -> "${names[keys.indexOf(k)]}: ${statusOf(k)}" }
+
+    /** State of one key since the app started, or null if this translator does not use it. */
+    fun statusOf(key: String): String? {
+        val i = keys.indexOf(key)
+        if (i < 0) return null
         val fmt = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
-        return keys.indices.joinToString("\n") { i ->
-            val state = when {
-                invalid[i] -> "✗ không hợp lệ"
-                restUntil[i] > now -> "⏸ hết lượt, dùng lại lúc ${fmt.format(java.util.Date(restUntil[i]))}"
-                i == current -> "▶ đang dùng"
-                else -> "✓ sẵn sàng"
-            }
-            "${names[i]}: $state · ${used[i]} lượt"
+        val state = when {
+            invalid[i] -> "✗ không hợp lệ"
+            restUntil[i] > System.currentTimeMillis() -> "⏸ hết lượt, dùng lại lúc ${fmt.format(java.util.Date(restUntil[i]))}"
+            i == current -> "▶ đang dùng"
+            else -> "✓ sẵn sàng"
         }
+        return "$state · ${used[i]} lượt"
     }
 
     // ---------- retries and key rotation ----------
@@ -583,6 +585,20 @@ class GeminiTranslator(
         private const val HOUR = 60 * MINUTE
         const val ALIAS_LITE = "gemini-flash-lite-latest"
         const val ALIAS_FLASH = "gemini-flash-latest"
+
+        /** Tries a key with a tiny free request (model list). Returns null if it works, else why not. */
+        fun checkKey(key: String): String? = try {
+            val conn = (URL("$BASE/models?pageSize=1").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 10_000; readTimeout = 10_000
+                setRequestProperty("x-goog-api-key", key)
+            }
+            val code = conn.responseCode
+            if (code == 200) null else {
+                val body = conn.errorStream?.bufferedReader()?.readText().orEmpty()
+                val msg = runCatching { JSONObject(body).getJSONObject("error").optString("message") }.getOrNull()
+                "HTTP $code ${msg ?: ""}".take(160)
+            }
+        } catch (e: Exception) { "Mạng: ${e.message ?: e.javaClass.simpleName}" }
 
         private val AUDIO_REFINE = """
             This is a second, careful listen. The <draft> lines were written by a faster model after one quick listen; they may contain misheard words, wrong speaker splits, wrong translations, or lines that were never said. Listen to the whole clip again and output the corrected lines in the same format. Keep a draft line only if you really hear it; drop it otherwise. Add turns the draft missed. Rate sure honestly for what you heard yourself.
