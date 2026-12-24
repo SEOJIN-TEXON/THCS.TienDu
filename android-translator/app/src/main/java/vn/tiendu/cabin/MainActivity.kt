@@ -695,9 +695,9 @@ class MainActivity : AppCompatActivity() {
         translator?.shutdown()
         val keys = savedKeys()
         val lite = prefs.getBoolean("lite", true)
-        translator = if (keys.isEmpty()) null else GeminiTranslator(keys, lite) { msg ->
+        translator = if (keys.isEmpty()) null else GeminiTranslator(keys, lite, onInfo = { msg ->
             runOnUiThread { tvTrStatus.text = msg }
-        }
+        })
         tvTrStatus.text = if (keys.isEmpty()) "Nhập Gemini API key trong ⚙"
         else "Đang kiểm tra key và tìm model Gemini mới nhất…"
     }
