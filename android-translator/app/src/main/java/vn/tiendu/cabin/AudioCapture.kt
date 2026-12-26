@@ -130,7 +130,8 @@ class AudioCapture(
                 frame[i] = (clean[i] * gateGain).toInt().coerceIn(-32768, 32767).toShort()
             }
 
-            stream?.let { out ->
+            val out = stream
+            if (out != null) {
                 write(chunk, frame.copyOf(n)); chunkFrames++
                 if (chunkFrames >= 5) { out(chunk.toByteArray()); chunk.reset(); chunkFrames = 0 }
                 continue
