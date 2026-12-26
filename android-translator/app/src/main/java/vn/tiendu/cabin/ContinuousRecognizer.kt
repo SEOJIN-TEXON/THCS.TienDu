@@ -58,7 +58,7 @@ class ContinuousRecognizer(
         running = true
         errorsInARow = 0
         soundMs = 0; gotWords = false
-        level = if (prefs.getBoolean("bilingualRec", false)) prefs.getInt("recLevel3", 0) else 2
+        level = if (prefs.getBoolean("bilingualRec", true)) prefs.getInt("recLevel3", 0) else 2
         listen()
     }
 

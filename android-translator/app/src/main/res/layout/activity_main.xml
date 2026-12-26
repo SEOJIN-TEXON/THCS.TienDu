@@ -49,6 +49,9 @@
             <Button android:id="@+id/btnModeAudio" style="?attr/materialButtonOutlinedStyle"
                 android:layout_width="0dp" android:layout_height="wrap_content"
                 android:layout_weight="1" android:text="🎧 Gemini nghe" />
+            <Button android:id="@+id/btnModeLive" style="?attr/materialButtonOutlinedStyle"
+                android:layout_width="0dp" android:layout_height="wrap_content"
+                android:layout_weight="0.8" android:text="🧪 Live" />
         </com.google.android.material.button.MaterialButtonToggleGroup>
 
         <TextView android:id="@+id/tvModeHint" android:layout_width="match_parent"

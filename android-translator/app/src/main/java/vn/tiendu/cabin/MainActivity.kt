@@ -58,6 +58,7 @@ class MainActivity : AppCompatActivity() {
         var wav: ByteArray? = null   // audio mode: the clip this bubble came from
         var group: MutableList<Card>? = null  // audio mode: bubbles from the same clip
         var hs: LiveSession? = null  // history session this bubble belongs to
+        var noTts = false            // Live mode speaks with Gemini's own voice
         val view = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(10), dp(14), dp(12))
@@ -151,6 +152,11 @@ class MainActivity : AppCompatActivity() {
 
     private var listening = false
     private val audioMode get() = tgMode.checkedButtonId == R.id.btnModeAudio
+    private val liveMode get() = tgMode.checkedButtonId == R.id.btnModeLive
+    private val modeName get() = when { audioMode -> "audio"; liveMode -> "live"; else -> "fast" }
+    private var live: LiveTranslator? = null
+    private val liveCards = arrayOfNulls<Card>(2)
+    private val liveSpeakers = mutableMapOf<String, Int>()
     private val cards = mutableListOf<Card>()
     private var currentCard: Card? = null   // fast mode: the utterance being spoken
     private var nextToSpeak = 0
@@ -199,7 +205,8 @@ class MainActivity : AppCompatActivity() {
                     .putInt("tgt", spTarget.selectedItemPosition).apply()
                 applyTtsLanguage(target.tag)
                 updateModeHint()
-                if (listening && !audioMode) { closeCurrentCard(); recognizer.stop(); committed = 0; recognizer.start(source.tag, target.tag) }
+                if (listening && liveMode) { stopListening(); requestStart() }
+                if (listening && !audioMode && !liveMode) { closeCurrentCard(); recognizer.stop(); committed = 0; recognizer.start(source.tag, target.tag) }
             }
             override fun onNothingSelected(p: AdapterView<*>?) {}
         }
@@ -219,11 +226,15 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<Button>(R.id.btnProfile).setOnClickListener { activeProfile?.let { editProfile(it) } }
 
-        tgMode.check(if (prefs.getString("mode", "fast") == "audio") R.id.btnModeAudio else R.id.btnModeFast)
+        tgMode.check(when (prefs.getString("mode", "fast")) {
+            "audio" -> R.id.btnModeAudio
+            "live" -> R.id.btnModeLive
+            else -> R.id.btnModeFast
+        })
         tgMode.addOnButtonCheckedListener { _, _, checked ->
             if (!checked) return@addOnButtonCheckedListener
             if (listening) stopListening()
-            prefs.edit().putString("mode", if (audioMode) "audio" else "fast").apply()
+            prefs.edit().putString("mode", modeName).apply()
             updateModeHint()
         }
         updateModeHint()
@@ -240,6 +251,7 @@ class MainActivity : AppCompatActivity() {
         swSpeak.isChecked = prefs.getBoolean("speak", false)
         swSpeak.setOnCheckedChangeListener { _, on ->
             prefs.edit().putBoolean("speak", on).apply()
+            live?.playAudio = on
             if (on) {
                 ensureTts()
                 tvStatus.text = "🔊 Đọc to bản dịch — nên dùng tai nghe để micro không thu lại tiếng đọc"
@@ -276,10 +288,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateModeHint() {
         swNoisy.visibility = if (audioMode) View.VISIBLE else View.GONE
+        if (liveMode) {
+            tvModeHint.text = "🧪 Gemini 4 Live Translate (thử nghiệm): nghe liên tục và dịch song song ${flagOf(source.tag)} ⇄ ${flagOf(target.tag)} gần như tức thì; bật 🔊 để nghe giọng dịch (nên dùng tai nghe). Không dùng bối cảnh/thuật ngữ, chưa tách người nói — chạm vào câu để chuốt lại theo bối cảnh."
+            return
+        }
         tvModeHint.text = if (audioMode)
             "Gemini nghe trực tiếp: chính xác hơn, tách màu từng người nói, dịch 2 chiều ${flagOf(source.tag)} ⇄ ${flagOf(target.tag)}. Chậm hơn 1–3 giây, tốn lượt free hơn."
         else
-            if (prefs.getBoolean("bilingualRec", false))
+            if (prefs.getBoolean("bilingualRec", true))
                 "Điện thoại thử nghe song ngữ ${flagOf(source.tag)} ⇄ ${flagOf(target.tag)}, tự đổi chiều dịch. Nhanh nhất, không tách người nói."
             else
                 "Điện thoại nghe ${flagOf(source.tag)}, dịch sang ${flagOf(target.tag)} (câu có chữ ${flagOf(target.tag)} tự dịch ngược lại). Nhanh nhất. Hai bên nói 2 thứ tiếng → dùng 🎧 Gemini nghe."
@@ -289,7 +305,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun requestStart() {
         if (translator == null) { showSettings(); return }
-        if (!audioMode && !SpeechRecognizer.isRecognitionAvailable(this)) {
+        if (!audioMode && !liveMode && !SpeechRecognizer.isRecognitionAvailable(this)) {
             tvStatus.text = "Máy chưa có dịch vụ nhận giọng nói (cài Google app) — hãy dùng chế độ 🎧 Gemini nghe"
             return
         }
@@ -302,11 +318,13 @@ class MainActivity : AppCompatActivity() {
         listening = true
         committed = 0
         liveSession = LiveSession(HistorySession(System.currentTimeMillis(), "",
-            activeProfile?.name.orEmpty(), if (audioMode) "audio" else "fast", source.tag, target.tag))
+            activeProfile?.name.orEmpty(), modeName, source.tag, target.tag))
         btnMic.text = "⏹  Dừng"
         btnMic.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.stop))
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        if (audioMode) {
+        if (liveMode) {
+            startLive()
+        } else if (audioMode) {
             pbLevel.visibility = View.VISIBLE
             tvStatus.text = "🎧 Đang nghe — mỗi khi người nói ngừng, Gemini sẽ dịch đoạn đó"
             capture.start()
@@ -321,6 +339,10 @@ class MainActivity : AppCompatActivity() {
         ui.removeCallbacks(flushPause)
         recognizer.stop()
         capture.stop()          // sends the last unfinished utterance, if any
+        capture.stream = null
+        live?.stop(); live = null
+        liveCards.forEach { it?.let { c -> c.closed = true; c.segs.forEach { s -> s.done = true }; c.render() } }
+        liveCards.fill(null)
         if (pendingTail.isNotBlank()) onFinal(pendingTail)
         closeCurrentCard()
         liveSession?.let { markDirty(it) }
@@ -465,6 +487,7 @@ class MainActivity : AppCompatActivity() {
                 fill(group, items, final)
                 if (final) {
                     group.forEach { it.wav = wav; it.group = group }
+                    group.forEach { fixDirection(it) }
                     maybeRefineAudio(group)
                 }
             } },
@@ -522,7 +545,66 @@ class MainActivity : AppCompatActivity() {
         scrollDown()
     }
 
+    // ---------- 🧪 Live: Gemini Live Translate, two sessions side by side ----------
+
+    private fun startLive() {
+        val tr = translator ?: return
+        val a = source; val b = target
+        tvStatus.text = "🧪 Đang kết nối Gemini Live…"
+        pbLevel.visibility = View.VISIBLE
+        liveSpeakers.clear()
+        val lt = LiveTranslator(LiveTranslator.MODEL, a, b,
+            keyProvider = { tr.liveKey() },
+            onKeyFailed = { k, permanent -> tr.liveKeyFailed(k, permanent) },
+            listener = object : LiveTranslator.Listener {
+                override fun onTurn(side: Int, source: String, translation: String, speaker: String?, final: Boolean) {
+                    runOnUiThread { liveTurn(side, if (side == 0) a else b, if (side == 0) b else a, source, translation, speaker, final) }
+                }
+                override fun onStatus(text: String) { runOnUiThread { tvStatus.text = text } }
+                override fun onError(text: String) { runOnUiThread { stopListening(); tvStatus.text = "✗ $text" } }
+            })
+        lt.playAudio = swSpeak.isChecked
+        live = lt
+        capture.stream = { pcm -> lt.send(pcm) }
+        lt.start()
+        capture.start()
+    }
+
+    private fun liveTurn(side: Int, from: Lang, to: Lang, src: String, tr: String, speaker: String?, final: Boolean) {
+        if (!listening) return
+        val who = speaker?.let { liveSpeakers.getOrPut(it) { liveSpeakers.size + 1 } } ?: (side + 1)
+        val c = liveCards[side]?.takeIf { cards.contains(it) }
+            ?: newCard(who, from.tag, to.tag).also { it.showName = speaker != null; it.noTts = true; liveCards[side] = it }
+        c.segs.clear()
+        c.segs += Seg(src).apply { text.append(tr); done = final }
+        c.closed = final
+        c.render()
+        scrollDown()
+        if (final) { liveCards[side] = null; speakReady() }
+    }
+
     // ---------- second pass: "chuốt lại" ----------
+
+    /**
+     * Both languages are always translated: a turn whose "translation" came back in the
+     * language it was spoken in (left as is) is translated again into the other language.
+     */
+    private fun fixDirection(c: Card) {
+        val tr = translator ?: return
+        val src = c.srcText(); val out = c.trText()
+        if (src.isBlank() || out.isBlank() || c.error != null) return
+        val from = pickSide(src, source, target, null)
+        val outSide = pickSide(out, source, target, null)
+        val same = norm(src) == norm(out)
+        if (outSide != from && !same) return
+        val to = if (from == source) target else source
+        c.srcTag = from.tag; c.tgtTag = to.tag
+        c.refining = true; c.render()
+        tr.refineText(src, "", contextBefore(c).takeLast(3).map { it.srcText() to it.trText() }, from, to, activeProfile,
+            onResult = { t -> runOnUiThread { c.refining = false; if (t.isNotBlank()) c.refinedTr = t; c.render() } },
+            onError = { _ -> runOnUiThread { c.refining = false; c.render() } },
+        )
+    }
 
     /** Fast mode: a sentence translated in several pieces is re-translated as a whole. */
     private fun maybeRefineFast(c: Card) {
@@ -677,7 +759,7 @@ class MainActivity : AppCompatActivity() {
     private fun speakReady() {
         while (nextToSpeak < cards.size && cards[nextToSpeak].complete) {
             val c = cards[nextToSpeak++]
-            if (swSpeak.isChecked && ttsReady && c.error == null && c.segs.none { it.error != null }) {
+            if (swSpeak.isChecked && ttsReady && !c.noTts && c.error == null && c.segs.none { it.error != null }) {
                 val text = c.trText()
                 if (text.isNotBlank()) {
                     applyTtsLanguage(c.tgtTag)
@@ -697,7 +779,7 @@ class MainActivity : AppCompatActivity() {
         val lite = prefs.getBoolean("lite", true)
         translator = if (keys.isEmpty()) null else GeminiTranslator(keys, lite, onInfo = { msg ->
             runOnUiThread { tvTrStatus.text = msg }
-        })
+        }).also { it.refineWithFlash = prefs.getBoolean("refineFlash", false) }
         tvTrStatus.text = if (keys.isEmpty()) "Nhập Gemini API key trong ⚙"
         else "Đang kiểm tra key và tìm model Gemini mới nhất…"
     }
@@ -727,9 +809,13 @@ class MainActivity : AppCompatActivity() {
                 arrayOf("Tắt", "Tự động khi Gemini không chắc", "Luôn chuốt lại mọi câu"))
             setSelection(prefs.getInt("refineAudio", 1))
         }
+        val refineFlash = android.widget.CheckBox(this).apply {
+            text = "Chuốt lại bằng Flash (hay hơn, nhưng free chỉ ~5 lượt/phút, ~20 lượt/ngày). Tắt = Flash-Lite"
+            isChecked = prefs.getBoolean("refineFlash", false)
+        }
         val bilingual = android.widget.CheckBox(this).apply {
-            text = "Thử nghe song ngữ ở chế độ ⚡ Nhanh (Android 13+, thử nghiệm — tắt nếu chế độ Nhanh không nghe)"
-            isChecked = prefs.getBoolean("bilingualRec", false)
+            text = "⚡ Nhanh: nghe song song 2 ngôn ngữ (Android 13+; máy không hỗ trợ sẽ tự lùi về nghe 1 ngôn ngữ — tắt nếu chế độ Nhanh không nghe)"
+            isChecked = prefs.getBoolean("bilingualRec", true)
             setPadding(0, pad / 2, 0, 0)
         }
         val box = LinearLayout(this).apply {
@@ -747,9 +833,10 @@ class MainActivity : AppCompatActivity() {
             addView(TextView(context).apply { text = "\nChuốt lại bản dịch"; alpha = 0.7f })
             addView(refineFast)
             addView(TextView(context).apply {
-                text = "🎧 Gemini nghe — nghe lại đoạn ghi âm bằng model Flash (tốn thêm lượt):"; textSize = 13f
+                text = "🎧 Gemini nghe — nghe lại đoạn ghi âm (tốn thêm lượt):"; textSize = 13f
             })
             addView(refineAudio)
+            addView(refineFlash)
         }
         AlertDialog.Builder(this)
             .setTitle("Cài đặt · phiên bản ${BuildConfig.VERSION_NAME}")
@@ -762,6 +849,7 @@ class MainActivity : AppCompatActivity() {
                     .putInt("sens", sens.selectedItemPosition)
                     .putBoolean("refineFast", refineFast.isChecked)
                     .putInt("refineAudio", refineAudio.selectedItemPosition)
+                    .putBoolean("refineFlash", refineFlash.isChecked)
                     .apply()
                 if (bilingual.isChecked) prefs.edit().putInt("recLevel3", 0).apply()  // try again from the top
                 capture.sensitivity = sens.selectedItemPosition

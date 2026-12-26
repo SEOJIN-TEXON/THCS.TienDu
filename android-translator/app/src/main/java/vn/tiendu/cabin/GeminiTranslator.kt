@@ -137,12 +137,26 @@ class GeminiTranslator(
 
     fun shutdown() = pool.shutdownNow()
 
+    /** For Live mode: the key to use now (may wait briefly), and reporting a refused key. */
+    fun liveKey(): String? = nextKey()?.let { (i, k) -> used[i]++; k }
+
+    fun liveKeyFailed(key: String, permanent: Boolean) {
+        val i = keys.indexOf(key)
+        if (i < 0) return
+        if (permanent) invalid[i] = true
+        rest(i, if (permanent) 365 * 24 * HOUR else MINUTE)
+        onInfo("Key «${names[i]}» ${if (permanent) "không hợp lệ" else "hết lượt"}${switchText(i)}")
+    }
+
     // ---------- second passes ("chuốt lại") ----------
+
+    /** Use full Flash for second passes (better, but only ~20 free requests a day). */
+    @Volatile var refineWithFlash = false
 
     /** Runs [call] with the careful Flash model, falling back to the fast one if Flash is unavailable. */
     private fun careful(call: (m: String) -> String): String {
         val m = refineModel
-        if (m == model) return call(model)
+        if (!refineWithFlash || m == model) return call(model)
         return try { call(m) } catch (e: HttpError) {
             if (e.code == 429 || e.code == 404 || e.code == 400) call(model) else throw e
         }
@@ -570,7 +584,7 @@ class GeminiTranslator(
         - speaker: a number for the voice. Tell voices apart by pitch (high/low), timbre, gender, age, accent, loudness/distance from the microphone, speaking speed and language. Use the numbers from <transcript> when it is clearly the same person (same voice, continuing the same thought); give a new voice the next unused number. Split the clip into separate turns whenever the voice changes, even mid-sentence or for a short reply ("yes", "네", "ok"). When two people talk at the same time, write each person's words as their own turn, in the order they started. A question and its answer are almost always two different speakers.
         - lang: the main language of the turn as a short code ("${a.tag.take(2)}", "${b.tag.take(2)}", "en", …).
         - source: exactly what was said, in the language(s) spoken, including mixed-in English words. Fix obvious mishearings using the context.
-        - translation: if the turn is mainly ${b.name}, translate it into ${a.name}; otherwise translate it into ${b.name}. Natural, spoken, idiomatic, like a skilled interpreter, not word-for-word.
+        - translation: ALWAYS translate, in both directions: a turn spoken mainly in ${b.name} is translated into ${a.name}; a turn spoken in ${a.name} (or any other language) is translated into ${b.name}. Never copy a turn unchanged into translation and never leave it in the language it was spoken in. A sentence that mixes languages is translated as a whole into the other language of the pair. Natural, spoken, idiomatic, like a skilled interpreter, not word-for-word.
         SHARED_RULES
         - sure: 1 to 5, how sure you are that these exact words were really spoken in this clip (5 = heard clearly, 3 = mostly clear, 1 = guessing). Be honest: soft or noisy speech that you still understand is 3 or 4; anything you are reconstructing is 1 or 2.
         Output exactly one line per turn, as soon as you know it, in this form and nothing else (no header, no markdown, no extra text):

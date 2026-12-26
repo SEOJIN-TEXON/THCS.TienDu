@@ -32,6 +32,8 @@ class AudioCapture(
     @Volatile var noisy = false
     /** 0 = normal, 1 = high, 2 = very high: how soft a voice may be and still be recorded. */
     @Volatile var sensitivity = 1
+    /** Live mode: every 100 ms of filtered audio goes here instead of being cut into utterances. */
+    @Volatile var stream: ((ByteArray) -> Unit)? = null
     @Volatile private var running = false
     private var thread: Thread? = null
 
@@ -126,6 +128,12 @@ class AudioCapture(
             for (i in 0 until n) {
                 gateGain += (gateTarget - gateGain) * (if (gateTarget > gateGain) 0.05 else 0.002)
                 frame[i] = (clean[i] * gateGain).toInt().coerceIn(-32768, 32767).toShort()
+            }
+
+            stream?.let { out ->
+                write(chunk, frame.copyOf(n)); chunkFrames++
+                if (chunkFrames >= 5) { out(chunk.toByteArray()); chunk.reset(); chunkFrames = 0 }
+                continue
             }
 
             if (noisy) {
