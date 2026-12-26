@@ -289,7 +289,7 @@ class MainActivity : AppCompatActivity() {
     private fun updateModeHint() {
         swNoisy.visibility = if (audioMode) View.VISIBLE else View.GONE
         if (liveMode) {
-            tvModeHint.text = "🧪 Gemini 4 Live Translate (thử nghiệm): nghe liên tục và dịch song song ${flagOf(source.tag)} ⇄ ${flagOf(target.tag)} gần như tức thì; bật 🔊 để nghe giọng dịch (nên dùng tai nghe). Không dùng bối cảnh/thuật ngữ, chưa tách người nói — chạm vào câu để chuốt lại theo bối cảnh."
+            tvModeHint.text = "🧪 Gemini 4 Live Translate (thử nghiệm): nghe liên tục và dịch song song ${flagOf(source.tag)} ⇄ ${flagOf(target.tag)} gần như tức thì; bật 🔊 để nghe giọng dịch (nên dùng tai nghe). Chưa tách người nói. ${if (prefs.getBoolean("refineLive", true)) "Mỗi câu tự chuốt lại theo bối cảnh (Flash-Lite)." else "Chạm vào câu để chuốt lại theo bối cảnh."}"
             return
         }
         tvModeHint.text = if (audioMode)
@@ -580,7 +580,11 @@ class MainActivity : AppCompatActivity() {
         c.closed = final
         c.render()
         scrollDown()
-        if (final) { liveCards[side] = null; speakReady() }
+        if (final) {
+            liveCards[side] = null; speakReady()
+            // Live ignores the context profile: re-translate each finished sentence with it.
+            if (prefs.getBoolean("refineLive", true) && src.isNotBlank()) refineCard(c)
+        }
     }
 
     // ---------- second pass: "chuốt lại" ----------
@@ -809,6 +813,10 @@ class MainActivity : AppCompatActivity() {
                 arrayOf("Tắt", "Tự động khi Gemini không chắc", "Luôn chuốt lại mọi câu"))
             setSelection(prefs.getInt("refineAudio", 1))
         }
+        val refineLive = android.widget.CheckBox(this).apply {
+            text = "✨ 🧪 Live: tự chuốt lại từng câu theo bối cảnh/thuật ngữ (Flash-Lite, mỗi câu tốn 1 lượt)"
+            isChecked = prefs.getBoolean("refineLive", true)
+        }
         val refineFlash = android.widget.CheckBox(this).apply {
             text = "Chuốt lại bằng Flash (hay hơn, nhưng free chỉ ~5 lượt/phút, ~20 lượt/ngày). Tắt = Flash-Lite"
             isChecked = prefs.getBoolean("refineFlash", false)
@@ -836,6 +844,7 @@ class MainActivity : AppCompatActivity() {
                 text = "🎧 Gemini nghe — nghe lại đoạn ghi âm (tốn thêm lượt):"; textSize = 13f
             })
             addView(refineAudio)
+            addView(refineLive)
             addView(refineFlash)
         }
         AlertDialog.Builder(this)
@@ -850,6 +859,7 @@ class MainActivity : AppCompatActivity() {
                     .putBoolean("refineFast", refineFast.isChecked)
                     .putInt("refineAudio", refineAudio.selectedItemPosition)
                     .putBoolean("refineFlash", refineFlash.isChecked)
+                    .putBoolean("refineLive", refineLive.isChecked)
                     .apply()
                 if (bilingual.isChecked) prefs.edit().putInt("recLevel3", 0).apply()  // try again from the top
                 capture.sensitivity = sens.selectedItemPosition
